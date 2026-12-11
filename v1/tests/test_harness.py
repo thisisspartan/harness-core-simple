@@ -3,6 +3,7 @@ import json, os, shutil, subprocess, sys, tempfile, time, unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "gate.py")
 START = os.path.join(ROOT, "scripts", "start.py")
+STOPFAIL = os.path.join(ROOT, "scripts", "stopfail.py")
 
 
 def sh(cwd, *cmd):
@@ -602,6 +603,56 @@ class DetectorTaskTests(DetectorTests):
         r = self.gate_t()
         self.assertEqual(r["decision"], "block")
         self.assertIn("task_incomplete", r["reason"])
+
+
+class StopFailureTests(Base):
+    """B2: stopfail.py logs the whole StopFailure payload (+ts), always exit 0, empty stdout."""
+
+    def test_valid_payload_logged_verbatim(self):
+        payload = {"hook_event_name": "StopFailure", "session_id": "sf1", "error": "rate_limit"}
+        out = self.call(STOPFAIL, payload)
+        self.assertEqual(out, "")
+        p = os.path.join(self.root, ".harness/state/stopfailure.jsonl")
+        d = json.loads(open(p, encoding="utf-8").readline())
+        self.assertEqual(d["payload"], payload)
+        self.assertTrue(d["ts"])
+
+    def test_garbage_input_is_silent_zero(self):
+        out = self.call(STOPFAIL, raw="not json at all {{{")
+        self.assertEqual(out, "")
+        p = os.path.join(self.root, ".harness/state/stopfailure.jsonl")
+        d = json.loads(open(p, encoding="utf-8").readline())
+        self.assertEqual(d["raw"], "not json at all {{{")
+
+    def test_empty_input_is_silent_zero(self):
+        self.assertEqual(self.call(STOPFAIL, raw=""), "")
+
+
+class PayloadLogTests(Base):
+    """B1: every gate invocation appends one diagnostic line to .harness/state/stop_payload.jsonl."""
+
+    def raw_payload(self, sess="pl1"):
+        return json.dumps({"hook_event_name": "Stop", "session_id": sess, "transcript_path": "/nope.jsonl",
+                           "last_assistant_message": "abc"})
+
+    def test_invocation_logged_and_stdout_unchanged(self):
+        self.assertIsNone(self.gate(sess="pl1", raw=self.raw_payload()))  # fail-open path: silence
+        p = os.path.join(self.root, ".harness/state/stop_payload.jsonl")
+        self.assertTrue(os.path.isfile(p))
+        d = json.loads(open(p, encoding="utf-8").readlines()[-1])
+        self.assertEqual(d["session_id"], "pl1")
+        self.assertEqual(d["hook_event_name"], "Stop")
+        self.assertEqual(d["keys"], sorted(d["keys"]))
+        self.assertIn("transcript_path", d["keys"])
+        self.assertTrue(d["has_last_assistant_message"])
+        self.assertEqual(d["last_assistant_message_len"], 3)
+        self.assertTrue(d["ts"])
+
+    def test_second_invocation_appends(self):
+        for _ in range(2):
+            self.gate(sess="pl2", raw=self.raw_payload("pl2"))
+        p = os.path.join(self.root, ".harness/state/stop_payload.jsonl")
+        self.assertEqual(len(open(p, encoding="utf-8").readlines()), 2)
 
 
 if __name__ == "__main__":

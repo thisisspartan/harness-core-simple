@@ -196,6 +196,24 @@ def run_verify(root, path):
     return rc, tail
 
 
+def log_payload(root, payload):
+    """B1 diagnostic: one line per invocation in .harness/state/stop_payload.jsonl. Never affects gate behavior."""
+    try:
+        lam = payload.get("last_assistant_message")
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+               "session_id": payload.get("session_id"),
+               "hook_event_name": payload.get("hook_event_name"),
+               "keys": sorted(payload),
+               "has_last_assistant_message": isinstance(lam, str),
+               "last_assistant_message_len": len(lam) if isinstance(lam, str) else None}
+        d = os.path.join(root, ".harness", "state")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "stop_payload.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def clear_fails(root, st, sess):
     """An allowed stop ends the 'in a row' streak."""
     if sess in st.get("fails", {}):
@@ -229,6 +247,7 @@ def main():
     if os.environ.get("HARNESS_GATE") == "0":
         return
     root, sess = project_root(payload), payload.get("session_id") or "?"
+    log_payload(root, payload)
     st = load_state(root)
 
     # --- guards 1+2: run ALWAYS, before any verify/tree early-exit ---
