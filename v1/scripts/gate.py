@@ -196,16 +196,25 @@ def run_verify(root, path):
     return rc, tail
 
 
-def log_payload(root, payload):
-    """B1 diagnostic: one line per invocation in .harness/state/stop_payload.jsonl. Never affects gate behavior."""
+def log_payload(root, payload, src, txt, decision):
+    """B1/E2 diagnostic: one line per invocation in .harness/state/stop_payload.jsonl. Never affects gate behavior."""
     try:
         lam = payload.get("last_assistant_message")
+        if src == "transcript":
+            tt = txt
+        else:
+            tt = last_assistant_text(payload.get("transcript_path"))
         rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                "session_id": payload.get("session_id"),
                "hook_event_name": payload.get("hook_event_name"),
                "keys": sorted(payload),
                "has_last_assistant_message": isinstance(lam, str),
-               "last_assistant_message_len": len(lam) if isinstance(lam, str) else None}
+               "last_assistant_message_len": len(lam) if isinstance(lam, str) else None,
+               "src": src,
+               "seen_len": None if txt is None else len(txt),
+               "seen_tail": None if txt is None else txt[-60:],
+               "transcript_tail": None if tt is None else tt[-60:],
+               "decision": decision}
         d = os.path.join(root, ".harness", "state")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "stop_payload.jsonl"), "a", encoding="utf-8") as f:
@@ -259,13 +268,17 @@ def main():
     if os.environ.get("HARNESS_GATE") == "0":
         return
     root, sess = project_root(payload), payload.get("session_id") or "?"
-    log_payload(root, payload)
     st = load_state(root)
 
     # --- guards 1+2: run ALWAYS, before any verify/tree early-exit ---
     reasons = []
+    txt, src = None, "transcript"
     try:
-        txt = last_assistant_text(payload.get("transcript_path"))
+        lam = payload.get("last_assistant_message")
+        if isinstance(lam, str):  # E1: the payload text is fresher than the transcript file
+            txt, src = lam, "payload"
+        else:
+            txt = last_assistant_text(payload.get("transcript_path"))
         r = leadin_reason(txt)
         if r:
             reasons.append(r)
@@ -274,6 +287,7 @@ def main():
             reasons.append(tr)
     except Exception as e:  # noqa: BLE001 - a broken detector never breaks the session, but it is logged
         log_gate_error(root, sess, e)
+    log_payload(root, payload, src, txt, "detector:%s" % ";".join(reasons) if reasons else None)
     if reasons:
         n = bump_fails(root, sess, st, {"kind": "detector", "reasons": reasons, "res": "BLOCK"})
         if n is not None:

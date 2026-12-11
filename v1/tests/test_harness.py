@@ -678,5 +678,57 @@ class DetectorErrorTests(Base):
         self.assertTrue(d["ts"])
 
 
+_sentinel_none = object()
+
+
+class PayloadTextSourceTests(DetectorTests):
+    """E1: lead-in text comes from payload.last_assistant_message when it is a string; transcript otherwise."""
+
+    def detp(self, sess="ps1", msg=_sentinel_none, tr_blocks=None):
+        tpath = self.transcript(tr_blocks) if tr_blocks is not None else "/nope.jsonl"
+        payload = {"session_id": sess, "transcript_path": tpath, "hook_event_name": "Stop"}
+        if msg is not _sentinel_none:
+            payload["last_assistant_message"] = msg
+        out = self.call(GATE, payload)
+        return json.loads(out) if out.strip() else None
+
+    def test_payload_message_wins_over_stale_transcript(self):
+        stale = self.transcript([{"type": "text", "text": "работаю"},
+                                 {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}])
+        out = self.call(GATE, {"session_id": "psa", "transcript_path": stale,
+                               "last_assistant_message": "Так, смотрим вывод:"})
+        r = json.loads(out)
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("truncated_leadin", r["reason"])
+
+    def test_complete_payload_message_silent(self):
+        self.assertIsNone(self.detp(msg="Готово: ok."))
+
+    def test_no_key_falls_back_to_transcript(self):
+        r = self.detp(tr_blocks=[{"type": "text", "text": "Проверяю:"}])
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("truncated_leadin", r["reason"])
+
+    def test_empty_payload_message_is_empty_turn(self):
+        r = self.detp(msg="")
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("empty_turn", r["reason"])
+
+    def test_nonstring_payload_message_falls_back(self):
+        r = self.detp(msg=42, tr_blocks=[{"type": "text", "text": "Проверяю:"}])
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("truncated_leadin", r["reason"])
+
+    def test_diag_fields_present(self):
+        self.detp(msg="Проверил. Итог такой.")
+        p = os.path.join(self.root, ".harness/state/stop_payload.jsonl")
+        d = json.loads(open(p, encoding="utf-8").readlines()[-1])
+        for k in ("src", "seen_len", "seen_tail", "transcript_tail", "decision"):
+            self.assertIn(k, d)
+        self.assertEqual(d["src"], "payload")
+        self.assertEqual(d["seen_tail"], "Проверил. Итог такой.")
+        self.assertIsNone(d["decision"])
+
+
 if __name__ == "__main__":
     unittest.main()
