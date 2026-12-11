@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Stop hook. Runs .harness/verify; while it fails, blocks the stop (at most MAX_BLOCKS times in a row).
-No verify script, no git, or HARNESS_GATE=0 -> silent no-op. Never raises: a broken gate must not break the session."""
+"""Stop hook with three guards, sharing one per-session block counter (max MAX_BLOCKS in a row):
+1. truncated_leadin / empty_turn: the driver model ended a turn with a lead-in ("сейчас проверю:", "вот что…:")
+   or with no visible text at all — read the last assistant turn from transcript_path (text blocks only).
+2. task_incomplete: .harness/task.md says the task is still in progress (explicit active status, or a dirty
+   tree with unchecked acceptance boxes). Done / waiting-for-operator statuses always pass.
+3. .harness/verify: unchanged legacy gate — runs on an unverified tree, blocks while it fails.
+Detectors run ALWAYS (even on a clean/verified tree, even with no verify script or no git). Every read that
+fails (no transcript, broken JSON) fails OPEN: a broken gate must never break the session."""
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -21,6 +28,148 @@ except ValueError:
     TIMEOUT = 540
 TAIL_LINES = 40
 TAIL_CHARS = 4000
+
+# --- detector tunables (operator-facing thresholds live here) ---
+TAIL_BYTES = 131072          # first read window of the transcript; grows x8 then whole file
+GROW_FACTOR = 8
+SHORT_TEXT_CHARS = 240       # a whole reply this short can still be a promise-only stall
+LEADIN_ENDS = (":", "...", "…")
+_RU_VERBS = (r"запущу|проверю|сделаю|посмотрю|прочитаю|напишу|исправлю|добавлю|выполню|начну|продолжу|попробую|"
+             r"запускаю|проверяю|смотрю|читаю|пишу|исправляю|добавляю|выполняю|начинаю|продолжаю|перейду|займусь|"
+             r"обновлю|создам|найду|разберу|соберу|прогоню|приступаю|приступлю|применю|починю|вызову|открою|сверю|посчитаю")
+_RU_FILLER = r"(?:отлично|хорошо|понял[а]?|ок|окей|итак|теперь|сейчас|дальше|далее|затем|потом|сначала|и)"
+PROMISE_RE = re.compile(  # verb-based: «Сейчас всё работает» must NOT match, «Теперь проверю» must
+    r"^\W*(?:" + _RU_FILLER + r"\W+){0,3}(?:(?:" + _RU_VERBS + r")\b|давай(?:те)?\b)"
+    r"|^\W*(?:сейчас|теперь|дальше|далее|затем|потом|сначала)\W+(?:\w+\W+){0,2}(?:" + _RU_VERBS + r")\b"
+    r"|^\W*(?:(?:ok|okay|alright|great|now|next|first|then|so)\W+){0,3}"
+    r"(?:let me|let's|i'll|i will|i'm going to|i am going to|going to)\b",
+    re.I | re.U)
+DONE_RE = re.compile(r"(ВЫПОЛНЕНО|ЗАКРЫТ|\bDONE\b)", re.IGNORECASE)
+NEG_RE = re.compile(r"(?:НЕ|NOT)\s*$", re.IGNORECASE)
+ACTIVE_RE = re.compile(r"(В РАБОТЕ|В ПРОЦЕССЕ|IN PROGRESS|НЕ ВЫПОЛНЕНО|NOT DONE|НЕ ЗАКРЫТ)", re.IGNORECASE)
+WAIT_RE = re.compile(r"(ОЖИДАН|WAITING|BLOCKED|ОПЕРАТОР)", re.IGNORECASE)
+STATUS_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:Status|Phase):\s*(.*)$")
+BOX_RE = re.compile(r"(?m)^\s*[-*] \[ \]")
+
+LEADIN_MSG = ("Ты оборвал ход на подводке без вызова инструмента. Вызови нужный инструмент прямо сейчас "
+              "или дай законченный итог (не заканчивай на ':' / '...', не обещай «сейчас проверю» без результата).")
+EMPTY_MSG = ("Последний ход не содержит видимого текста вообще. Либо вызови инструмент, либо дай полный ответ.")
+TASK_MSG = ("Задача по .harness/task.md ещё активна. Либо доделай и закрой чекбоксы/поставь Status: ВЫПОЛНЕНО, "
+            "либо явно зафиксируй Status: ОЖИДАНИЕ ОПЕРАТОРА (с вопросом оператору).")
+
+
+def last_assistant_text(path):
+    """Visible text (type=text blocks only) of the LAST assistant message, or None = cannot evaluate (fail open).
+    "" means the turn had no visible text. Reads the tail 128KiB, then x8, then the whole file; the first line of
+    a cut window is dropped, and a turn group starting at the window edge widens (it may be truncated).
+    Sidechain and API-error turns are skipped; a turn with tool_use is not our business."""
+    if not path or not isinstance(path, str):
+        return None
+    try:
+        size = os.path.getsize(path)
+        window = TAIL_BYTES
+        while True:
+            whole = window >= size
+            with open(path, "rb") as f:
+                f.seek(0 if whole else size - window)
+                lines = f.read().split(b"\n")
+            if not whole:
+                lines = lines[1:]  # drop the partial line the seek cut
+            entries = []
+            for ln in lines:
+                try:
+                    e = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(e, dict):
+                    entries.append(e)
+            asst = [i for i, e in enumerate(entries) if e.get("type") == "assistant" and not e.get("isSidechain")
+                    and isinstance(e.get("message"), dict)]
+            if asst:
+                last = entries[asst[-1]]
+                mid = last["message"].get("id")
+                group = [i for i in asst if entries[i]["message"].get("id") == mid] if mid else [asst[-1]]
+                if whole or group[0] > 0:  # group touching the window edge may be cut: widen
+                    break
+            else:
+                if whole:
+                    return None
+                window *= GROW_FACTOR
+                continue
+            if whole:
+                break
+            window *= GROW_FACTOR
+        if last.get("isApiErrorMessage"):
+            return None
+        parts = []
+        for i in group:
+            content = entries[i]["message"].get("content")
+            if isinstance(content, str):
+                parts.append(content)
+                continue
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") in ("tool_use", "server_tool_use"):
+                    return None
+                if b.get("type") == "text" and isinstance(b.get("text"), str):
+                    parts.append(b["text"])
+        return "\n".join(parts)
+    except Exception:
+        return None
+
+
+def leadin_reason(text):
+    if text is None:
+        return None
+    t = text.strip()
+    if not t:
+        return "empty_turn"
+    last = t.splitlines()[-1].strip()
+    if t.endswith(("```", "?")) or last.startswith("|") or last.endswith("|"):
+        return None
+    if t.endswith(LEADIN_ENDS):
+        return "truncated_leadin"
+    if len(t) <= SHORT_TEXT_CHARS and len(t.splitlines()) <= 2 and PROMISE_RE.search(t):
+        return "truncated_leadin"
+    return None
+
+
+def task_reason(root):
+    """.harness/task.md completion state -> reason code or None."""
+    p = os.path.join(root, ".harness", "task.md")
+    if not os.path.isfile(p):
+        return None
+    try:
+        txt = open(p, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    status = ""
+    mm = STATUS_RE.findall(txt)
+    if mm:
+        status = mm[-1].strip()
+    if not status:
+        sec = re.search(r"(?im)^#{1,4}\s*Status\s*$", txt)
+        if sec:
+            for line in txt[sec.end():].splitlines():
+                if line.strip():
+                    status = line.strip().lstrip("-* ").strip()
+                    break
+    if status:
+        if WAIT_RE.search(status):
+            return None
+        if ACTIVE_RE.search(status):
+            return "task_incomplete"
+        m = DONE_RE.search(status)
+        if m:
+            if NEG_RE.search(status[max(0, m.start() - 6):m.start()]):
+                return "task_incomplete"
+            return None
+    if "not started" in txt.lower():
+        return None
+    if BOX_RE.search(txt):
+        return "task_incomplete"
+    return None
 
 
 def run_verify(root, path):
@@ -47,6 +196,29 @@ def run_verify(root, path):
     return rc, tail
 
 
+def clear_fails(root, st, sess):
+    """An allowed stop ends the 'in a row' streak."""
+    if sess in st.get("fails", {}):
+        st["fails"].pop(sess, None)
+        save_state(root, st)
+
+
+def bump_fails(root, sess, st, extra_log):
+    """Shared per-session block counter. -> attempt number, or None if the cap is reached (gave up, state saved)."""
+    fails = st.setdefault("fails", {})
+    n = fails.get(sess, 0) + 1
+    if n > MAX_BLOCKS:
+        fails.pop(sess, None)
+        st.setdefault("base", {})[sess] = tree_id(root) or "nogit"
+        log(root, dict(session=sess, result="GAVE_UP", attempt=n, **extra_log))
+        save_state(root, st)
+        return None
+    fails[sess] = n
+    log(root, dict(session=sess, result=extra_log.pop("res", "FAIL"), attempt=n, **extra_log))
+    save_state(root, st)
+    return n
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -57,17 +229,41 @@ def main():
     if os.environ.get("HARNESS_GATE") == "0":
         return
     root, sess = project_root(payload), payload.get("session_id") or "?"
+    st = load_state(root)
+
+    # --- guards 1+2: run ALWAYS, before any verify/tree early-exit ---
+    reasons = []
+    txt = last_assistant_text(payload.get("transcript_path"))
+    r = leadin_reason(txt)
+    if r:
+        reasons.append(r)
+    tr = task_reason(root)
+    if tr:
+        reasons.append(tr)
+    if reasons:
+        n = bump_fails(root, sess, st, {"kind": "detector", "reasons": reasons, "res": "BLOCK"})
+        if n is not None:
+            msgs = {"truncated_leadin": LEADIN_MSG, "empty_turn": EMPTY_MSG, "task_incomplete": TASK_MSG}
+            print(json.dumps({"decision": "block", "reason": "; ".join(reasons) + " (attempt %d/%d). %s"
+                              % (n, MAX_BLOCKS, " ".join(msgs[r] for r in reasons))}))
+            return
+        print(json.dumps({"systemMessage": "harness gate gave up: %s after %d blocks"
+                          % ("; ".join(reasons), MAX_BLOCKS)}))
+
+    # --- guard 3: legacy verify gate (unchanged) ---
     verify = os.path.join(root, ".harness", "verify")
     if not os.path.isfile(verify):
+        clear_fails(root, st, sess)
         return
     if not os.access(verify, os.X_OK):
         print(json.dumps({"systemMessage": "harness gate off: .harness/verify is not executable (chmod +x)"}))
         return
     tree = tree_id(root)
     if tree is None:
+        clear_fails(root, st, sess)
         return
-    st = load_state(root)
     if tree == st.get("pass") or tree == st.get("base", {}).get(sess):
+        clear_fails(root, st, sess)
         return  # already verified, or nothing changed in this session: do not re-run
     t0 = time.time()
     rc, tail = run_verify(root, verify)
@@ -79,20 +275,15 @@ def main():
         log(root, {"session": sess, "result": "PASS", "secs": secs})
         save_state(root, st)
         return
-    n = fails.get(sess, 0) + 1
     why = "timed out after %ds" % TIMEOUT if rc is None else "exited %d" % rc
-    if n > MAX_BLOCKS:
-        fails.pop(sess, None)
-        st.setdefault("base", {})[sess] = tree_id(root) or tree  # no new edits -> no more blocking this session
-        log(root, {"session": sess, "result": "GAVE_UP", "rc": rc, "secs": secs})
-        save_state(root, st)
-        print(json.dumps({"systemMessage": "harness gate gave up: .harness/verify still failing after %d attempts" % MAX_BLOCKS}))
-        return
-    fails[sess] = n
-    log(root, {"session": sess, "result": "FAIL", "rc": rc, "secs": secs, "attempt": n})
-    save_state(root, st)
-    print(json.dumps({"decision": "block",
-                      "reason": ".harness/verify %s (attempt %d/%d). Last %d lines:\n%s" % (why, n, MAX_BLOCKS, TAIL_LINES, tail)}))
+    n = bump_fails(root, sess, st, {"kind": "verify", "rc": rc, "secs": secs})
+    if n is not None:
+        print(json.dumps({"decision": "block",
+                          "reason": ".harness/verify %s (attempt %d/%d). Last %d lines:\n%s"
+                                    % (why, n, MAX_BLOCKS, TAIL_LINES, tail)}))
+    else:
+        print(json.dumps({"systemMessage": "harness gate gave up: .harness/verify still failing after %d attempts:\n%s"
+                          % (MAX_BLOCKS, tail)}))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-import json, os, subprocess, sys, tempfile, time, unittest
+import json, os, shutil, subprocess, sys, tempfile, time, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "gate.py")
@@ -418,6 +418,190 @@ class LoopGuardTests(unittest.TestCase):
         r = subprocess.run([sys.executable, GUARD], input="nope",
                            capture_output=True, text=True, env=env)
         self.assertEqual(0, r.returncode)
+
+
+class DetectorTests(Base):
+    """Lead-in/empty-turn and task-completion detectors: run on ANY tree, even without .harness/verify."""
+
+    def transcript(self, blocks, mid="m1"):
+        lines = [json.dumps({"type": "assistant", "uuid": "u%d" % i,
+                             "message": {"role": "assistant", "id": mid, "content": [b]}})
+                 for i, b in enumerate(blocks)]
+        return self.write("transcript.jsonl", "\n".join(lines) + "\n")
+
+    def det(self, blocks, sess="s1", mid="m1", path=None):
+        p = path or self.transcript(blocks, mid)
+        out = self.call(GATE, {"session_id": sess, "transcript_path": p})
+        return json.loads(out) if out.strip() else None
+
+
+class DetectorLeadInTests(DetectorTests):
+    def test_leadin_colon_blocks_on_clean_tree_without_verify(self):
+        r = self.det([{"type": "text", "text": "Проверил бинарь, вот что он показал:"}])
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("truncated_leadin", r["reason"])
+
+    def test_ellipsis_leadin_blocks(self):
+        self.assertIn("truncated_leadin", self.det([{"type": "text", "text": "Дальше будет интересно…"}])["reason"])
+
+    def test_short_promise_without_ellipsis_blocks(self):
+        self.assertIn("truncated_leadin", self.det([{"type": "text", "text": "Сейчас проверю"}])["reason"])
+
+    def test_complete_reply_passes(self):
+        self.assertIsNone(self.det([{"type": "text",
+                                     "text": "Готово: медиана 130.1 t/s. Отчёт в .harness/out/ab173/results.tsv."}]))
+
+    def test_table_and_codeblock_endings_pass(self):
+        t = "| метрика | значение |\n|---|---|\n| engine | 130.1 |"
+        self.assertIsNone(self.det([{"type": "text", "text": t}]))
+        c = "Вот патч:\n```bash\ncp a b\n```"
+        self.assertIsNone(self.det([{"type": "text", "text": c}]))
+
+    def test_long_complete_reply_starting_with_let_me_passes(self):
+        self.assertIsNone(self.det([{"type": "text", "text": "Let me check the logs. " + "x" * 300}]))
+
+    def test_thinking_blocks_excluded_turn_grouped_by_id(self):
+        blocks = [{"type": "thinking", "thinking": "надо доделать"}, {"type": "text", "text": "Итог готов."}]
+        self.assertIsNone(self.det(blocks))  # full text with thinking around it passes
+
+    def test_multi_text_blocks_same_turn_concatenated(self):
+        p = self.transcript([{"type": "text", "text": "Проверка завершена. Результат ниже:"}], mid="m0")
+        with open(p, "a", encoding="utf-8") as f:  # same message.id, another text block
+            f.write(json.dumps({"type": "assistant", "uuid": "u9",
+                                "message": {"role": "assistant", "id": "m0",
+                                           "content": [{"type": "text", "text": "\nПрофиль: ok"}]}}) + "\n")
+        out = self.call(GATE, {"session_id": "s1", "transcript_path": p})
+        self.assertIsNone(json.loads(out) if out.strip() else None)
+
+    def test_earlier_turn_not_used_when_final_turn_is_short_promise(self):
+        p = self.transcript([{"type": "text", "text": "Отчёт полный, серия закрыта и проверена гейтом."}], mid="m0")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "uuid": "u9",
+                                "message": {"role": "assistant", "id": "m1",
+                                           "content": [{"type": "text", "text": "сейчас проверю"}]}}) + "\n")
+        r = json.loads(self.call(GATE, {"session_id": "s1", "transcript_path": p}))
+        self.assertEqual(r["decision"], "block")
+
+    def test_empty_visible_turn_blocks(self):
+        r = self.det([{"type": "thinking", "thinking": "осталось только отчитаться"}])
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("empty_turn", r["reason"])
+
+    def test_tool_use_turn_fails_open(self):
+        self.assertIsNone(self.det([{"type": "text", "text": "Проверю:"},
+                                    {"type": "tool_use", "name": "Bash", "id": "t1", "input": {}}]))
+
+    def test_broken_transcript_fails_open(self):
+        p = self.write("transcript.jsonl", "}{not json\n\n")
+        self.assertIsNone(self.det([], path=p))
+
+    def test_missing_transcript_fails_open(self):
+        self.assertIsNone(self.det([], path=os.path.join(self.root, "nope.jsonl")))
+
+    def test_shared_cap_three_blocks_then_release(self):
+        for _ in range(3):
+            self.assertEqual("block", self.det([{"type": "text", "text": "вот что показали замеры:"}])["decision"])
+        r = self.det([{"type": "text", "text": "вот что показали замеры:"}])
+        self.assertNotEqual("block", (r or {}).get("decision"))
+        self.assertIn("gave up", r["systemMessage"])
+
+    def test_detector_block_logged_with_reason(self):
+        self.det([{"type": "text", "text": "сейчас запущу тесты:"}])
+        lines = open(os.path.join(self.root, ".harness/state/gate.jsonl"), encoding="utf-8").read().splitlines()
+        rec = json.loads(lines[-1])
+        self.assertEqual(rec["result"], "BLOCK")
+        self.assertIn("truncated_leadin", rec["reasons"])
+
+    def test_no_false_positive_now_it_works(self):
+        self.assertIsNone(self.det([{"type": "text", "text": "Сейчас всё работает. 65 тестов OK."}]))
+
+    def test_question_passes(self):
+        self.assertIsNone(self.det([{"type": "text", "text": "Запустить тесты?"}]))
+        self.assertIsNone(self.det([{"type": "text", "text": "Now I'll check the output?"}]))
+
+    def test_sidechain_turns_skipped(self):
+        p = self.write("transcript.jsonl", json.dumps(
+            {"type": "assistant", "isSidechain": True,
+             "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "проверяю:"}]}}) + "\n")
+        self.assertIsNone(self.det([], path=p))
+
+    def test_allowed_stop_resets_streak(self):
+        bad = self.write("bad.jsonl", json.dumps(
+            {"type": "assistant", "message": {"id": "m1", "role": "assistant",
+             "content": [{"type": "text", "text": "Проверяю:"}]}}) + "\n")
+        good = self.write("good.jsonl", json.dumps(
+            {"type": "assistant", "message": {"id": "m2", "role": "assistant",
+             "content": [{"type": "text", "text": "Готово: ok."}]}}) + "\n")
+        p = os.path.join(self.root, "t.jsonl")
+        for path, expect in ((bad, "block"), (good, None), (bad, "block")):
+            shutil.copy(path, p)
+            out = self.call(GATE, {"session_id": "s1", "transcript_path": p})
+            r = json.loads(out) if out.strip() else None
+            if expect:
+                self.assertEqual(r["decision"], expect)
+                self.assertIn("attempt 1/3", r["reason"])
+            else:
+                self.assertIsNone(r)
+
+
+class DetectorTaskTests(DetectorTests):
+    def gate_t(self):
+        return self.gate()
+
+    def test_status_negative_substring_blocks(self):
+        self.write(".harness/task.md", "# Task\nGoal: X\nStatus: НЕ ВЫПОЛНЕНО\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_status_in_progress_blocks(self):
+        self.write(".harness/task.md", "Status: В РАБОТЕ\n")
+        self.assertIn("task_incomplete", self.gate_t()["reason"])
+
+    def test_status_done_passes(self):
+        self.write(".harness/task.md", "Status: ВЫПОЛНЕНО. Прод стабилен.\n")
+        self.assertIsNone(self.gate_t())
+
+    def test_status_done_english_passes(self):
+        self.write(".harness/task.md", "Status: DONE\n")
+        self.assertIsNone(self.gate_t())
+
+    def test_status_awaiting_operator_passes(self):
+        self.write(".harness/task.md", "Status: ОЖИДАНИЕ ОПЕРАТОРА — нужен пуск стенда.\n")
+        self.assertIsNone(self.gate_t())
+
+    def test_hash_status_section_done_passes(self):
+        self.write(".harness/task.md", "# Task\nGoal: X\n## Status\n- Phase: DONE\n")
+        self.assertIsNone(self.gate_t())
+
+    def test_template_fresh_clean_tree_passes(self):
+        tpl = open(os.path.join(ROOT, "templates", "task.md"), encoding="utf-8").read()
+        self.write(".harness/task.md", tpl)
+        self.assertIsNone(self.gate_t())
+
+    def test_dirty_tree_with_open_boxes_blocks(self):
+        self.write(".harness/task.md", "Goal: X\nAcceptance:\n- [ ] доделать шаг 2\n")
+        self.write("a.txt", "2")  # dirty
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_checked_boxes_pass(self):
+        self.write(".harness/task.md", "Goal: X\n- [x] шаг 1\n- [x] шаг 2\n")
+        self.write("a.txt", "2")
+        self.assertIsNone(self.gate_t())
+
+    def test_no_task_md_is_noop(self):
+        self.write("a.txt", "2")
+        self.assertIsNone(self.gate_t())
+
+    def test_detector_runs_even_when_verify_passes(self):
+        self.verify("exit 0")
+        self.start()
+        self.write(".harness/task.md", "Status: В РАБОТЕ\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
 
 
 if __name__ == "__main__":
