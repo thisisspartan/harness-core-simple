@@ -655,5 +655,28 @@ class PayloadLogTests(Base):
         self.assertEqual(len(open(p, encoding="utf-8").readlines()), 2)
 
 
+class DetectorErrorTests(Base):
+    """D1: an exception inside the detector block is logged to .harness/state/gate_errors.jsonl, not swallowed."""
+
+    def test_raising_detector_is_logged_and_fail_open(self):
+        wrap = self.write("wrap.py", (
+            "import sys\n"
+            "sys.path.insert(0, %r)\n"
+            "import gate\n"
+            "def boom(path):\n"
+            "    raise RuntimeError('synthetic boom')\n"
+            "gate.last_assistant_text = boom\n"
+            "gate.main()\n" % os.path.join(ROOT, "scripts")))
+        out = self.call(wrap, {"session_id": "er1"})
+        self.assertEqual(out, "")  # gate stays silent: fail open
+        p = os.path.join(self.root, ".harness/state/gate_errors.jsonl")
+        self.assertTrue(os.path.isfile(p))
+        d = json.loads(open(p, encoding="utf-8").readline())
+        self.assertEqual(d["session"], "er1")
+        self.assertEqual(d["error"], "RuntimeError")
+        self.assertIn("synthetic boom", d["msg"])
+        self.assertTrue(d["ts"])
+
+
 if __name__ == "__main__":
     unittest.main()

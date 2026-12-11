@@ -214,6 +214,18 @@ def log_payload(root, payload):
         pass
 
 
+def log_gate_error(root, sess, e):
+    """D1: detector-block exceptions must not be swallowed silently — one JSON line, then still fail open."""
+    try:
+        d = os.path.join(root, ".harness", "state")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "gate_errors.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": sess,
+                                "error": type(e).__name__, "msg": str(e)[:300]}, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def clear_fails(root, st, sess):
     """An allowed stop ends the 'in a row' streak."""
     if sess in st.get("fails", {}):
@@ -252,13 +264,16 @@ def main():
 
     # --- guards 1+2: run ALWAYS, before any verify/tree early-exit ---
     reasons = []
-    txt = last_assistant_text(payload.get("transcript_path"))
-    r = leadin_reason(txt)
-    if r:
-        reasons.append(r)
-    tr = task_reason(root)
-    if tr:
-        reasons.append(tr)
+    try:
+        txt = last_assistant_text(payload.get("transcript_path"))
+        r = leadin_reason(txt)
+        if r:
+            reasons.append(r)
+        tr = task_reason(root)
+        if tr:
+            reasons.append(tr)
+    except Exception as e:  # noqa: BLE001 - a broken detector never breaks the session, but it is logged
+        log_gate_error(root, sess, e)
     if reasons:
         n = bump_fails(root, sess, st, {"kind": "detector", "reasons": reasons, "res": "BLOCK"})
         if n is not None:
