@@ -8,6 +8,8 @@ You own the outcome: work until the project's check passes. Ask the operator onl
 - Ask subagents for a brief verdict (<=20 lines) plus file path if output was saved; record verdicts in .harness/task.md under Evidence.
 - Durable project facts belong in CLAUDE.md or docs, not only in the conversation.
 - Never abandon active work with plain text: a turn ends only when the goal is verified done, the operator's input/approval/credentials are needed, or a hard blocker survived bounded diagnosis. No "started, waiting..." replies.
+- Never end a turn on a lead-in: no "сейчас проверю:", "вот что…:" or trailing ':'/'...' without a tool call or a finished result. If you mean to act, emit the tool call in the same turn.
+- If you must stop while waiting for the operator, put `Status: ОЖИДАНИЕ ОПЕРАТОРА` (plus your question) in .harness/task.md first — that is the only legitimate non-done stop.
 - Long commands (>30s: ssh, builds, benchmarks): call Bash in the foreground with an explicit timeout (up to 600000 ms); don't hide output behind `> /tmp/x.log` alone (tee it). If the harness moved the command to background, don't end the turn to await a notification — Read its output file and poll bounded (`sleep` + status check, max iterations) in the same turn until it exits.
 - Every polling loop needs max iterations and a timeout; never walk `/proc/.../children` without a depth/PPID guard against recursing into your own process tree.
 - Claim nothing works without its actual output or exit code.
