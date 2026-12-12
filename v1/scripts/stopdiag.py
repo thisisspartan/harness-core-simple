@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only stop-diagnosis: classify why the agent stopped, using only .harness/state logs and the transcript.
-Never writes anything, always exits 0. Classes: F detector_crashed, A api_error, C detector_miss, B blocked,
-D normal_stop, E no_hook_event (checked in that order)."""
+"""Read-only stop-diagnosis: classify every stop event in the window, using only .harness/state logs and the
+transcript. Never writes anything, always exits 0. One event = one stop_payload / stopfailure / gate_errors line.
+Event classes: F detector_crashed (gate_errors within 60 s of the event), A api_error (stopfailure),
+C detector_miss (decision=null + lead-in tail or empty text), B blocked (decision set;
+gave_up_after_3_blocks when a GAVE_UP in gate.jsonl is within 60 s), D otherwise. CLASS line = the event nearest
+--around (freshest without it); no events at all -> E."""
 import argparse
+import calendar
 import glob
 import json
 import os
@@ -11,6 +15,8 @@ import sys
 import time
 
 FILES = ("stop_payload.jsonl", "gate.jsonl", "gate_errors.jsonl", "stopfailure.jsonl")
+EVENT_FILES = (("stop_payload.jsonl", "payload"), ("gate_errors.jsonl", "gate_error"),
+               ("stopfailure.jsonl", "failure"))
 
 
 def parse_ts(v):
@@ -23,6 +29,18 @@ def parse_ts(v):
         except (ValueError, OverflowError):
             return None
     return None
+
+
+def parse_utc(v):
+    """Transcript timestamps are UTC ISO (…T…:…:…Z); anything else is treated as local."""
+    if not isinstance(v, str):
+        return None
+    try:
+        if v.endswith("Z"):
+            return calendar.timegm(time.strptime(v[:19], "%Y-%m-%dT%H:%M:%S"))
+        return time.mktime(time.strptime(v[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
 
 
 def read_jsonl(path):
@@ -58,7 +76,38 @@ def plugin_processes():
     return rows
 
 
-def transcript_tail(session_id, n=4):
+def event_tail(rec, kind):
+    if kind == "failure":
+        p = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        return p.get("error") or p.get("hook_event_name") or ""
+    if kind == "gate_error":
+        return rec.get("error") or rec.get("msg") or ""
+    return rec.get("seen_tail") or ""
+
+
+def classify_event(kind, rec, ts, errors_win, gate_win):
+    for e in errors_win:
+        ets = parse_ts(e.get("ts"))
+        if ets is not None and abs(ets - ts) <= 60:
+            return "F", "детектор упал; исключение записано в gate_errors.jsonl"
+    if kind == "failure":
+        return "A", "ход закончился ошибкой API (StopFailure), гейт её не блокирует"
+    seen = (rec.get("seen_tail") or "").rstrip()
+    if rec.get("decision") is None and (seen.endswith((":", "...", "…")) or rec.get("last_assistant_message_len") == 0):
+        return "C", "детектор не среагировал на подводку/пустой ход (промах детектора)"
+    if rec.get("decision"):
+        for g in gate_win:
+            if g.get("result") == "GAVE_UP":
+                gts = parse_ts(g.get("ts"))
+                if gts is not None and abs(gts - ts) <= 60:
+                    return "gave_up_after_3_blocks", "гейт 3 раза блокировал и сдался", g
+        return "B", "гейт блокировал остановку (штатная защита)"
+    if rec.get("decision") is None and not isinstance(rec.get("seen_tail"), str):
+        return "D", "запись есть, но формат без полей детектора (старая версия gate)"
+    return "D", "ход закончился законченным текстом — причины остановки в логах нет"
+
+
+def transcript_entries(session_id):
     if not session_id or not isinstance(session_id, str):
         return None, []
     pats = glob.glob(os.path.join(os.path.expanduser("~"), ".claude", "projects", "*", session_id + ".jsonl"))
@@ -68,7 +117,7 @@ def transcript_tail(session_id, n=4):
     entries = []
     try:
         with open(path, "rb") as f:
-            for ln in f.read().splitlines()[-40:]:
+            for ln in f.read().splitlines():
                 try:
                     e = json.loads(ln)
                 except ValueError:
@@ -78,7 +127,7 @@ def transcript_tail(session_id, n=4):
     except OSError:
         return path, []
     rows = []
-    for e in entries[-n:]:
+    for e in entries:
         msg = e.get("message") if isinstance(e.get("message"), dict) else {}
         content = msg.get("content")
         if isinstance(content, str):
@@ -89,33 +138,10 @@ def transcript_tail(session_id, n=4):
             first = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")[:200]
         else:
             kinds, first = [], ""
-        rows.append({"type": e.get("type"), "timestamp": e.get("timestamp"), "message_id": msg.get("id"),
-                     "isApiErrorMessage": bool(e.get("isApiErrorMessage")), "content_kinds": kinds,
-                     "text_head": first if e.get("isApiErrorMessage") else None})
+        rows.append({"type": e.get("type"), "timestamp": e.get("timestamp"), "_epoch": parse_utc(e.get("timestamp")),
+                     "message_id": msg.get("id"), "isApiErrorMessage": bool(e.get("isApiErrorMessage")),
+                     "content_kinds": kinds, "text_head": first if e.get("isApiErrorMessage") else None})
     return path, rows
-
-
-def classify(state, payload_win, gate_win, errors_win, failures_win):
-    if errors_win:
-        return "F", "детектор упал; исключение записано в gate_errors.jsonl", errors_win[-1:]
-    if failures_win:
-        return "A", "ход закончился ошибкой API (StopFailure), гейт её не блокирует", failures_win[-1:]
-    for p in payload_win:
-        seen = (p.get("seen_tail") or "").rstrip()
-        if p.get("decision") is None and (seen.endswith((":", "...", "…")) or p.get("last_assistant_message_len") == 0):
-            return "C", "детектор не среагировал на подводку/пустой ход (промах детектора)", [p]
-    for p in payload_win:
-        if p.get("decision"):
-            for g in gate_win:
-                if g.get("result") == "GAVE_UP":
-                    return "gave_up_after_3_blocks", "гейт 3 раза блокировал и сдался", [p, g]
-            return "B", "гейт блокировал остановку (штатная защита)", [p]
-    for p in payload_win:
-        if p.get("decision") is None and isinstance(p.get("seen_tail"), str):
-            return "D", "ход закончился законченным текстом — причины остановки в логах нет", [p]
-    if payload_win:
-        return "D", "запись есть, но формат без полей детектора (старая версия gate)", payload_win[-1:]
-    return "E", "ни stop_payload, ни stopfailure в окне нет: сессия, вероятно, запущена без плагина (до коммита 7da8eff)", []
 
 
 def main():
@@ -136,16 +162,44 @@ def main():
     lo, hi = center - a.window * 60, center + a.window * 60
 
     recs = {name: [r for r in read_jsonl(os.path.join(state, name)) if in_window(r, lo, hi)] for name in FILES}
-    payload_win = recs["stop_payload.jsonl"]
-    procs = plugin_processes()
+    events = []
+    for name, kind in EVENT_FILES:
+        for r in recs[name]:
+            ts = parse_ts(r.get("ts"))
+            if ts is None:
+                continue
+            res = classify_event(kind, r, ts, recs["gate_errors.jsonl"], recs["gate.jsonl"])
+            ev = {"kind": kind, "ts": ts, "class": res[0], "why": res[1], "rec": r}
+            if len(res) > 2:
+                ev["gave_up_rec"] = res[2]
+            events.append(ev)
+    events.sort(key=lambda e: e["ts"])
+    if not a.around:
+        chosen = max(events, key=lambda e: e["ts"]) if events else None
+    else:
+        chosen = min(events, key=lambda e: abs(e["ts"] - center)) if events else None
+    code, why = (chosen["class"], chosen["why"]) if chosen else \
+        ("E", "ни stop_payload, ни stopfailure в окне нет: сессия, вероятно, запущена без плагина (до коммита 7da8eff)")
+
     sess = None
-    for p in reversed(payload_win):
-        if p.get("session_id"):
-            sess = p["session_id"]
+    for e in reversed(events):
+        sid = e["rec"].get("session_id")
+        if not sid and e["kind"] == "failure" and isinstance(e["rec"].get("payload"), dict):
+            sid = e["rec"]["payload"].get("session_id")
+        if sid:
+            sess = sid
             break
-    tpath, trows = transcript_tail(sess)
-    code, why, basis = classify(state, payload_win, recs["gate.jsonl"], recs["gate_errors.jsonl"],
-                                recs["stopfailure.jsonl"])
+    tpath, trows = transcript_entries(sess)
+    if chosen and trows:
+        withts = [r for r in trows if r["_epoch"] is not None]
+        if withts:
+            near = min(withts, key=lambda r: abs(r["_epoch"] - chosen["ts"]))
+            shown = sorted(withts, key=lambda r: abs(r["_epoch"] - chosen["ts"]))[:6]
+            shown.sort(key=lambda r: r["_epoch"])
+        else:
+            near, shown = None, trows[-6:]
+    else:
+        near, shown = None, trows[-4:]
 
     task_status = None
     tp = os.path.join(a.project, ".harness", "task.md")
@@ -157,35 +211,37 @@ def main():
         except OSError:
             pass
 
+    procs = plugin_processes()
     if a.json:
-        print(json.dumps({"window": [lo, hi], "processes": procs, "records": recs, "transcript": tpath,
-                          "transcript_tail": trows, "task_status": task_status, "class": code, "why": why},
+        print(json.dumps({"window": [lo, hi], "processes": procs, "events": events,
+                          "chosen": chosen, "transcript": tpath, "transcript_rows": trows,
+                          "task_status": task_status, "class": code, "why": why},
                          ensure_ascii=False, indent=1))
     else:
         print("== 1. процессы claude (только с --plugin-dir) ==")
         for line in procs:
             print(("[PLUGIN] " if "--plugin-dir" in line else "[no plugin] ") + line[:200])
-        print("== 2. записи в окне %d мин ==" % a.window)
-        for name in FILES:
-            print("-- %s: %d" % (name, len(recs[name])))
-            for r in recs[name]:
-                if name == "stop_payload.jsonl":
-                    print("   ts=%s src=%s lam_len=%s seen_tail=%r transcript_tail=%r decision=%s"
-                          % (r.get("ts"), r.get("src"), r.get("last_assistant_message_len"), r.get("seen_tail"),
-                             r.get("transcript_tail"), r.get("decision")))
-                else:
-                    print("   " + json.dumps(r, ensure_ascii=False)[:200])
-        print("== 3. транскрипт сессии (%s), последние 4 ==" % (tpath or "не найден по session_id"))
-        for r in trows:
-            print("   type=%s ts=%s mid=%s api_err=%s kinds=%s%s"
-                  % (r["type"], r["timestamp"], r["message_id"], r["isApiErrorMessage"], r["content_kinds"],
+        print("== 2. события в окне %d мин: %d ==" % (a.window, len(events)))
+        for e in events:
+            tail = event_tail(e["rec"], e["kind"])
+            print("   %s %s %-24s %r%s" % (time.strftime("%H:%M:%S", time.localtime(e["ts"])), e["kind"][:4],
+                                           e["class"], tail[:60], " <-- CLASS" if e is chosen else ""))
+        print("== 3. транскрипт сессии (%s), %s =="
+              % (tpath or "не найден по session_id",
+                 ("6 ближайших к выбранному событию" if chosen else "последние 4")))
+        for r in shown:
+            print("   %s type=%s ts=%s mid=%s api_err=%s kinds=%s%s"
+                  % ("<--" if r is near else "   ", r["type"], r["timestamp"], r["message_id"],
+                     r["isApiErrorMessage"], r["content_kinds"],
                      (" text=%r" % r["text_head"]) if r["text_head"] else ""))
         if task_status:
             print("== task.md: %s" % task_status)
         print("CLASS: %s - %s" % (code, why))
-        print("основано на:")
-        for b in basis:
-            print("   " + json.dumps(b, ensure_ascii=False)[:300])
+        if chosen:
+            print("строки лога выбранного события (%s):" % chosen["kind"])
+            print("   " + json.dumps(chosen["rec"], ensure_ascii=False))
+            if "gave_up_rec" in chosen:
+                print("   " + json.dumps(chosen["gave_up_rec"], ensure_ascii=False))
     sys.exit(0)
 
 

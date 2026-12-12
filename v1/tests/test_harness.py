@@ -736,7 +736,8 @@ class StopDiagTests(unittest.TestCase):
     STOPDIAG = os.path.join(ROOT, "scripts", "stopdiag.py")
 
     def run_diag(self, root, extra=()):
-        r = subprocess.run([sys.executable, self.STOPDIAG, "--project", root], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, self.STOPDIAG, "--project", root] + list(extra),
+                           capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -808,6 +809,52 @@ class StopDiagTests(unittest.TestCase):
         d = self.makedir({".harness/state/stop_payload.jsonl": "not json {{{\n",
                           ".harness/state/gate.jsonl": "also not json\n"})
         self.assertIn("CLASS: E", self.run_diag(d))
+
+
+class StopDiagEventTests(StopDiagTests):
+    """Per-event classification: each log record is one event; CLASS = event nearest --around."""
+
+    def iso_at(self, hhmm):
+        return time.strftime("%Y-%m-%d", time.localtime()) + "T" + hhmm + ":00" + time.strftime("%z")
+
+    def iso_off(self, secs):
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() + secs))
+
+    def test_two_events_around_picks_class(self):
+        d = self.makedir({
+            ".harness/state/stop_payload.jsonl":
+                self.payload_line(ts=self.iso_at("12:16"), decision="detector:truncated_leadin",
+                                  seen_tail="Сейчас запущу тесты:", last_assistant_message_len=24)
+                + self.payload_line(ts=self.iso_at("12:21"), decision=None, seen_tail="Готово: 91 тест OK.",
+                                    last_assistant_message_len=22),
+            ".harness/state/gate.jsonl":
+                json.dumps({"session": "s1", "result": "BLOCK", "reason": "truncated_leadin",
+                            "attempt": 1, "ts": self.iso_at("12:16")}) + "\n"})
+        out21 = self.run_diag(d, ["--around", "12:21", "--window", "15"])
+        self.assertIn("CLASS: D", out21)
+        out16 = self.run_diag(d, ["--around", "12:16", "--window", "15"])
+        self.assertIn("CLASS: B", out16)
+        for out in (out16, out21):
+            self.assertIn("Сейчас запущу тесты:", out)
+            self.assertIn("Готово: 91 тест OK.", out)
+
+    def test_no_around_freshest_event(self):
+        d = self.makedir({".harness/state/stop_payload.jsonl":
+                          self.payload_line(ts=self.iso_off(-600), decision="detector:truncated_leadin",
+                                            seen_tail="Подводка:")
+                          + self.payload_line(ts=self.iso_off(-60), decision=None, seen_tail="Финиш.",
+                                              last_assistant_message_len=7)})
+        self.assertIn("CLASS: D", self.run_diag(d))
+
+    def test_untruncated_chosen_event(self):
+        long_tail = "Х" * 300
+        d = self.makedir({".harness/state/stopfailure.jsonl":
+                          json.dumps({"ts": self.iso_at("12:16"), "payload": {"hook_event_name": "StopFailure",
+                                                                             "error": "overloaded",
+                                                                             "error_details": long_tail}}) + "\n"})
+        out = self.run_diag(d, ["--around", "12:16", "--window", "15"])
+        self.assertIn("CLASS: A", out)
+        self.assertIn(long_tail, out)
 
 
 class RotationTests(Base):
