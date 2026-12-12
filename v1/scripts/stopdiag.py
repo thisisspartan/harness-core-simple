@@ -127,20 +127,23 @@ def transcript_entries(session_id):
     except OSError:
         return path, []
     rows = []
-    for e in entries:
+    for n, e in enumerate(entries, 1):
         msg = e.get("message") if isinstance(e.get("message"), dict) else {}
         content = msg.get("content")
         if isinstance(content, str):
             kinds = ["text"]
-            first = content[:200]
+            text = content
         elif isinstance(content, list):
             kinds = [b.get("type", "?") for b in content if isinstance(b, dict)]
-            first = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")[:200]
+            text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
         else:
-            kinds, first = [], ""
+            kinds, text = [], ""
+        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
         rows.append({"type": e.get("type"), "timestamp": e.get("timestamp"), "_epoch": parse_utc(e.get("timestamp")),
                      "message_id": msg.get("id"), "isApiErrorMessage": bool(e.get("isApiErrorMessage")),
-                     "content_kinds": kinds, "text_head": first if e.get("isApiErrorMessage") else None})
+                     "content_kinds": kinds, "text_head": text[:200] if e.get("isApiErrorMessage") else None,
+                     "stop_reason": msg.get("stop_reason"), "output_tokens": usage.get("output_tokens"),
+                     "text_len": len(text), "text_tail": text[-80:], "line": n})
     return path, rows
 
 
@@ -234,6 +237,11 @@ def main():
                   % ("<--" if r is near else "   ", r["type"], r["timestamp"], r["message_id"],
                      r["isApiErrorMessage"], r["content_kinds"],
                      (" text=%r" % r["text_head"]) if r["text_head"] else ""))
+            if near is not None and (r is near or (r["type"] == "assistant" and r["message_id"]
+                                                   and r["message_id"] == near["message_id"])):
+                print("       stop_reason=%s out_tok=%s kinds=%s text_len=%s%s line=%s"
+                      % (r["stop_reason"], r["output_tokens"], r["content_kinds"], r["text_len"],
+                         (" text_tail=%r" % r["text_tail"]) if r["text_len"] else "", r["line"]))
         if task_status:
             print("== task.md: %s" % task_status)
         print("CLASS: %s - %s" % (code, why))

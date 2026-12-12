@@ -735,9 +735,9 @@ class StopDiagTests(unittest.TestCase):
 
     STOPDIAG = os.path.join(ROOT, "scripts", "stopdiag.py")
 
-    def run_diag(self, root, extra=()):
+    def run_diag(self, root, extra=(), env=None):
         r = subprocess.run([sys.executable, self.STOPDIAG, "--project", root] + list(extra),
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -754,6 +754,9 @@ class StopDiagTests(unittest.TestCase):
 
     def iso(self):
         return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    def iso_off(self, secs):
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() + secs))
 
     def payload_line(self, **kw):
         rec = {"ts": self.iso(), "session_id": "s1", "hook_event_name": "Stop", "src": "payload"}
@@ -817,9 +820,6 @@ class StopDiagEventTests(StopDiagTests):
     def iso_at(self, hhmm):
         return time.strftime("%Y-%m-%d", time.localtime()) + "T" + hhmm + ":00" + time.strftime("%z")
 
-    def iso_off(self, secs):
-        return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() + secs))
-
     def test_two_events_around_picks_class(self):
         d = self.makedir({
             ".harness/state/stop_payload.jsonl":
@@ -855,6 +855,44 @@ class StopDiagEventTests(StopDiagTests):
         out = self.run_diag(d, ["--around", "12:16", "--window", "15"])
         self.assertIn("CLASS: A", out)
         self.assertIn(long_tail, out)
+
+
+class StopDiagTranscriptDetailTests(StopDiagTests):
+    """Nearest transcript record (and assistant records sharing its message.id) get one detail line:
+    stop_reason, output_tokens, content kinds, text length, last 80 chars, file line number."""
+
+    def test_detail_line_on_synthetic_transcript(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        tdir = os.path.join(home, ".claude", "projects", "proj")
+        os.makedirs(tdir)
+        ev = self.iso_off(-120)
+        # transcript ts is UTC: same instant as the local event ts
+        tstamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 120))
+        with open(os.path.join(tdir, "s1.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user",
+                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                                                           time.gmtime(time.time() - 122)),
+                                "message": {"role": "user", "content": "go"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "timestamp": tstamp,
+                                "message": {"id": "m1", "role": "assistant", "stop_reason": "end_turn",
+                                            "usage": {"output_tokens": 159},
+                                            "content": [{"type": "thinking", "thinking": "думаю"},
+                                                        {"type": "text", "text": "Проверка три:"}]}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "timestamp": tstamp,
+                                "message": {"id": "m1", "role": "assistant",
+                                            "content": [{"type": "tool_use", "name": "Bash"}]}}) + "\n")
+        d = self.makedir({".harness/state/stop_payload.jsonl":
+                          self.payload_line(ts=ev, session_id="s1", decision=None,
+                                            seen_tail="Готово.", last_assistant_message_len=7)})
+        env = dict(os.environ)
+        env["HOME"] = home
+        out = self.run_diag(d, env=env)
+        self.assertIn("stop_reason=end_turn out_tok=159", out)
+        self.assertIn("['thinking', 'text']", out)
+        self.assertIn("text_len=13", out)
+        self.assertIn("'Проверка три:'", out)
+        self.assertIn("line=2", out)
 
 
 class RotationTests(Base):
