@@ -13,3 +13,4 @@ You own the outcome: work until the project's check passes. Ask the operator onl
 - Long commands (>30s: ssh, builds, benchmarks): call Bash in the foreground with an explicit timeout (up to 600000 ms); don't hide output behind `> /tmp/x.log` alone (tee it). If the harness moved the command to background, don't end the turn to await a notification — Read its output file and poll bounded (`sleep` + status check, max iterations) in the same turn until it exits.
 - Every polling loop needs max iterations and a timeout; never walk `/proc/.../children` without a depth/PPID guard against recursing into your own process tree.
 - Claim nothing works without its actual output or exit code.
+- If the operator says you stopped, got stuck, or trailed off: run the stopdiag skill, show its output, and name the cause only by the CLASS line (see v1/docs/STOP-DIAGNOSIS.md).

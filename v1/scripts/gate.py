@@ -16,7 +16,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lib import load_state, log, project_root, save_state, tree_id  # noqa: E402
+from lib import load_state, log, project_root, rotate_tail, save_state, tree_id  # noqa: E402
 
 for _stream in (sys.stdin, sys.stdout):  # Claude Code speaks UTF-8 on hook stdio, whatever the locale
     if hasattr(_stream, "reconfigure"):
@@ -217,8 +217,10 @@ def log_payload(root, payload, src, txt, decision):
                "decision": decision}
         d = os.path.join(root, ".harness", "state")
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "stop_payload.jsonl"), "a", encoding="utf-8") as f:
+        p = os.path.join(d, "stop_payload.jsonl")
+        with open(p, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        rotate_tail(p)
     except Exception:
         pass
 

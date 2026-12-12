@@ -78,6 +78,21 @@ def save_state(root, state):
         pass
 
 
+def rotate_tail(path, keep=2000, max_bytes=1 << 20):
+    """Step 2: a JSONL log over 1 MiB keeps its last `keep` lines (temp file + rename). Never raises."""
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return
+        with open(path, "rb") as f:
+            lines = f.read().splitlines(True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.writelines(lines[-keep:])
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def log(root, rec):
     try:
         d = os.path.join(root, ".harness", "state")

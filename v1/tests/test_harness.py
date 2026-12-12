@@ -730,5 +730,113 @@ class PayloadTextSourceTests(DetectorTests):
         self.assertIsNone(d["decision"])
 
 
+class StopDiagTests(unittest.TestCase):
+    """stopdiag.py: read-only classifier of a stop, one synthetic state dir per class."""
+
+    STOPDIAG = os.path.join(ROOT, "scripts", "stopdiag.py")
+
+    def run_diag(self, root, extra=()):
+        r = subprocess.run([sys.executable, self.STOPDIAG, "--project", root], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def makedir(self, files):
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, ".harness/state"))
+        for rel, body in files.items():
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def iso(self):
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    def payload_line(self, **kw):
+        rec = {"ts": self.iso(), "session_id": "s1", "hook_event_name": "Stop", "src": "payload"}
+        rec.update(kw)
+        return json.dumps(rec) + "\n"
+
+    def test_F_detector_crashed(self):
+        d = self.makedir({".harness/state/gate_errors.jsonl":
+                          json.dumps({"ts": self.iso(), "session": "s1", "error": "RuntimeError", "msg": "boom"}) + "\n"})
+        self.assertIn("CLASS: F", self.run_diag(d))
+
+    def test_A_api_error(self):
+        d = self.makedir({".harness/state/stopfailure.jsonl":
+                          json.dumps({"ts": self.iso(), "payload": {"hook_event_name": "StopFailure",
+                                                                    "error": "rate_limit", "error_details": "qps"}}) + "\n"})
+        out = self.run_diag(d)
+        self.assertIn("CLASS: A", out)
+        self.assertIn("rate_limit", out)
+
+    def test_C_detector_miss(self):
+        d = self.makedir({".harness/state/stop_payload.jsonl":
+                          self.payload_line(decision=None, seen_tail="Сейчас проверю:",
+                                            last_assistant_message_len=15)})
+        self.assertIn("CLASS: C", self.run_diag(d))
+
+    def test_B_blocked(self):
+        d = self.makedir({".harness/state/stop_payload.jsonl":
+                          self.payload_line(decision="detector:truncated_leadin", seen_tail="Проверка:")})
+        self.assertIn("CLASS: B", self.run_diag(d))
+
+    def test_B_gave_up(self):
+        d = self.makedir({
+            ".harness/state/stop_payload.jsonl": self.payload_line(decision="detector:empty_turn", seen_tail=""),
+            ".harness/state/gate.jsonl": json.dumps({"session": "s1", "result": "GAVE_UP", "attempt": 4,
+                                                     "ts": time.time()}) + "\n"})
+        self.assertIn("gave_up_after_3_blocks", self.run_diag(d))
+
+    def test_D_normal_stop(self):
+        d = self.makedir({".harness/state/stop_payload.jsonl":
+                          self.payload_line(decision=None, seen_tail="Готово: 75 тестов OK.",
+                                            last_assistant_message_len=25),
+                          ".harness/task.md": "Goal: X\nStatus: ВЫПОЛНЕНО\n"})
+        out = self.run_diag(d)
+        self.assertIn("CLASS: D", out)
+        self.assertIn("ВЫПОЛНЕНО", out)
+
+    def test_E_empty_dir(self):
+        d = self.makedir({})
+        out = self.run_diag(d)
+        self.assertIn("CLASS: E", out)
+
+    def test_E_garbage_json(self):
+        d = self.makedir({".harness/state/stop_payload.jsonl": "not json {{{\n",
+                          ".harness/state/gate.jsonl": "also not json\n"})
+        self.assertIn("CLASS: E", self.run_diag(d))
+
+
+class RotationTests(Base):
+    """Step 2: payload/failure logs over 1 MiB keep their last 2000 lines (temp file + rename)."""
+
+    def test_stop_payload_rotates(self):
+        p = os.path.join(self.root, ".harness/state/stop_payload.jsonl")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            for i in range(3000):
+                f.write(json.dumps({"filler": "x" * 400, "i": i}) + "\n")
+        self.assertGreater(os.path.getsize(p), 1 << 20)
+        self.gate(sess="rot1", raw=json.dumps({"session_id": "rot1", "hook_event_name": "Stop"}))
+        lines = open(p, encoding="utf-8").readlines()
+        self.assertEqual(len(lines), 2000)
+        self.assertEqual(json.loads(lines[-1])["session_id"], "rot1")
+
+    def test_stopfailure_rotates(self):
+        p = os.path.join(self.root, ".harness/state/stopfailure.jsonl")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            for i in range(3000):
+                f.write(json.dumps({"filler": "x" * 400, "i": i}) + "\n")
+        self.assertGreater(os.path.getsize(p), 1 << 20)
+        self.call(STOPFAIL, {"session_id": "rot2", "hook_event_name": "StopFailure"})
+        lines = open(p, encoding="utf-8").readlines()
+        self.assertEqual(len(lines), 2000)
+        self.assertEqual(json.loads(lines[-1])["payload"]["session_id"], "rot2")
+
+
 if __name__ == "__main__":
     unittest.main()
