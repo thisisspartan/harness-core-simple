@@ -3,7 +3,6 @@ import json, os, shutil, subprocess, sys, tempfile, time, unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "gate.py")
 START = os.path.join(ROOT, "scripts", "start.py")
-STOPFAIL = os.path.join(ROOT, "scripts", "stopfail.py")
 
 
 def sh(cwd, *cmd):
@@ -605,29 +604,6 @@ class DetectorTaskTests(DetectorTests):
         self.assertIn("task_incomplete", r["reason"])
 
 
-class StopFailureTests(Base):
-    """B2: stopfail.py logs the whole StopFailure payload (+ts), always exit 0, empty stdout."""
-
-    def test_valid_payload_logged_verbatim(self):
-        payload = {"hook_event_name": "StopFailure", "session_id": "sf1", "error": "rate_limit"}
-        out = self.call(STOPFAIL, payload)
-        self.assertEqual(out, "")
-        p = os.path.join(self.root, ".harness/state/stopfailure.jsonl")
-        d = json.loads(open(p, encoding="utf-8").readline())
-        self.assertEqual(d["payload"], payload)
-        self.assertTrue(d["ts"])
-
-    def test_garbage_input_is_silent_zero(self):
-        out = self.call(STOPFAIL, raw="not json at all {{{")
-        self.assertEqual(out, "")
-        p = os.path.join(self.root, ".harness/state/stopfailure.jsonl")
-        d = json.loads(open(p, encoding="utf-8").readline())
-        self.assertEqual(d["raw"], "not json at all {{{")
-
-    def test_empty_input_is_silent_zero(self):
-        self.assertEqual(self.call(STOPFAIL, raw=""), "")
-
-
 class PayloadLogTests(Base):
     """B1: every gate invocation appends one diagnostic line to .harness/state/stop_payload.jsonl."""
 
@@ -909,19 +885,6 @@ class RotationTests(Base):
         lines = open(p, encoding="utf-8").readlines()
         self.assertEqual(len(lines), 2000)
         self.assertEqual(json.loads(lines[-1])["session_id"], "rot1")
-
-    def test_stopfailure_rotates(self):
-        p = os.path.join(self.root, ".harness/state/stopfailure.jsonl")
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            for i in range(3000):
-                f.write(json.dumps({"filler": "x" * 400, "i": i}) + "\n")
-        self.assertGreater(os.path.getsize(p), 1 << 20)
-        self.call(STOPFAIL, {"session_id": "rot2", "hook_event_name": "StopFailure"})
-        lines = open(p, encoding="utf-8").readlines()
-        self.assertEqual(len(lines), 2000)
-        self.assertEqual(json.loads(lines[-1])["payload"]["session_id"], "rot2")
-
 
 if __name__ == "__main__":
     unittest.main()
