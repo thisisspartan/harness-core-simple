@@ -9,6 +9,15 @@ def sh(cwd, *cmd):
     subprocess.run(cmd, cwd=cwd, check=True, capture_output=True)
 
 
+def clean_env(**extra):
+    """A live session sets HARNESS_LOOP_SAME_N=3 (and other HARNESS_*/CLAUDE_* vars); hooks must be run
+    without them so the suite gives the same result inside the harness and outside it. Explicit
+    overrides in `extra` (HARNESS_GATE, HARNESS_VERIFY_TIMEOUT, ...) are applied after the strip."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "CLAUDE_"))}
+    e.update(extra)
+    return e
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -43,7 +52,7 @@ class Base(unittest.TestCase):
             return len(f.read().split())
 
     def call(self, script, payload=None, env=None, raw=None):
-        e = dict(os.environ, CLAUDE_PROJECT_DIR=self.root, **(env or {}))
+        e = clean_env(CLAUDE_PROJECT_DIR=self.root, **(env or {}))
         r = subprocess.run([sys.executable, script], input=raw if raw is not None else json.dumps(payload or {}),
                            capture_output=True, text=True, env=e)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -219,7 +228,7 @@ class GateTests(Base):
                 f.write("#!/bin/sh\nexit 1\n")
             os.chmod(v, 0o755)
             r = subprocess.run([sys.executable, GATE], input="{}", capture_output=True, text=True,
-                               env=dict(os.environ, CLAUDE_PROJECT_DIR=d))
+                               env=clean_env(CLAUDE_PROJECT_DIR=d))
             self.assertEqual((r.returncode, r.stdout.strip()), (0, ""))
 
     def test_repo_without_commits_works(self):
@@ -230,7 +239,7 @@ class GateTests(Base):
             with open(v, "w") as f:
                 f.write("#!/bin/sh\nexit 1\n")
             os.chmod(v, 0o755)
-            env = dict(os.environ, CLAUDE_PROJECT_DIR=d)
+            env = clean_env(CLAUDE_PROJECT_DIR=d)
             subprocess.run([sys.executable, START], input='{"session_id":"z"}', capture_output=True, text=True, env=env)
             with open(os.path.join(d, "f.py"), "w") as f:
                 f.write("x=1")
@@ -267,7 +276,7 @@ class GateTests(Base):
         with open(v, "w") as f:
             f.write("#!/usr/bin/env bash\necho x >> '%s'\nexit 0\n" % self.counter)
         os.chmod(v, 0o755)
-        env = dict(os.environ, CLAUDE_PROJECT_DIR=sub)
+        env = clean_env(CLAUDE_PROJECT_DIR=sub)
         run = lambda s: subprocess.run([sys.executable, s], input='{"session_id":"sd"}',
                                        capture_output=True, text=True, env=env, check=True)
         run(START)
@@ -349,7 +358,7 @@ class StartTests(Base):
             sh(d, "git", "init", "-q")
             out = subprocess.run([sys.executable, START], input='{"session_id":"z"}',
                                  capture_output=True, text=True,
-                                 env=dict(os.environ, CLAUDE_PROJECT_DIR=d), check=True).stdout
+                                 env=clean_env(CLAUDE_PROJECT_DIR=d), check=True).stdout
             self.assertIn("branch=", out)
             self.assertNotIn("branch=no-git", out)
 
@@ -367,7 +376,7 @@ class LoopGuardTests(unittest.TestCase):
     def call(self, payload, sess="s1", agent="main", raw=None):
         payload = dict(payload, session_id=sess, agent_id=agent)
         stdin = raw if raw is not None else json.dumps(payload)
-        env = dict(os.environ, TMPDIR=self.tmp.name)
+        env = clean_env(TMPDIR=self.tmp.name)
         r = subprocess.run([sys.executable, GUARD], input=stdin,
                            capture_output=True, text=True, env=env)
         return r.returncode, r.stderr
@@ -414,7 +423,7 @@ class LoopGuardTests(unittest.TestCase):
         self.assertEqual(2, self.bash("ls", agent="main")[0])
 
     def test_garbage_stdin_fail_open(self):
-        env = dict(os.environ, TMPDIR=self.tmp.name, LC_ALL="C")
+        env = clean_env(TMPDIR=self.tmp.name, LC_ALL="C")
         r = subprocess.run([sys.executable, GUARD], input="nope",
                            capture_output=True, text=True, env=env)
         self.assertEqual(0, r.returncode)
@@ -861,7 +870,7 @@ class StopDiagTranscriptDetailTests(StopDiagTests):
         d = self.makedir({".harness/state/stop_payload.jsonl":
                           self.payload_line(ts=ev, session_id="s1", decision=None,
                                             seen_tail="Готово.", last_assistant_message_len=7)})
-        env = dict(os.environ)
+        env = clean_env()
         env["HOME"] = home
         out = self.run_diag(d, env=env)
         self.assertIn("stop_reason=end_turn out_tok=159", out)

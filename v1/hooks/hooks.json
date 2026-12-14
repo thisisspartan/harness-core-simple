@@ -9,9 +9,6 @@
     "PreToolUse": [
       { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/loop_guard.py\"", "timeout": 5 } ] }
     ],
-    "PostToolBatch": [
-      { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/bad_call.py\"", "timeout": 10 } ] }
-    ],
     "PreCompact": [
       { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/precompact.py\"", "timeout": 10 } ] }
     ]

@@ -5,8 +5,12 @@ Two-stage response (measured low-bit session, 14.12): the 1st and 2nd hit only b
 (stderr + exit 2 / permissionDecision deny); the 3rd consecutive block stops the loop outright
 (`continue: False`) and clears the guard state so the next run in the session starts clean.
 HARNESS_GATE=0 -> the guard never intervenes. State is isolated per (session_id, agent_id).
+Every blocked call is logged to .harness/state/guard.jsonl in projects that have .harness/.
 """
 import hashlib, json, os, re, sys, tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lib import log_guard  # noqa: E402
 
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
@@ -110,6 +114,7 @@ if (name == "Edit" and isinstance(inp, dict)
     reason = ("Edit с old_string == new_string ничего не меняет; "
               "перечитай файл через Read(file_path, offset, limit) и повтори с реальным old_string.")
     n = bump_blocks(f"noop:{h}")
+    log_guard(d, "loop_guard", "stop" if n >= STOP_BLOCKS else "deny", "noop_edit")
     if n >= STOP_BLOCKS:
         clear_state()
         out = deny(reason)
@@ -141,6 +146,7 @@ if same_loop or period_loop or again:
         kind = "a repeat of the call just blocked"
     save_json(path, cand)  # a blocked retry belongs to the history: it keeps the cycle in phase
     n = bump_blocks("loop")  # one counter per agent: a period-2 and a period-3 loop are the same loop
+    log_guard(d, "loop_guard", "stop" if n >= STOP_BLOCKS else "deny", kind)
     if n >= STOP_BLOCKS:
         clear_state()
         out = deny(f"Loop guard stopped the session: {kind} in a row, {n} blocked calls in a row.")

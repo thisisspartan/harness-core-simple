@@ -93,6 +93,29 @@ def rotate_tail(path, keep=2000, max_bytes=1 << 20):
         pass
 
 
+def log_guard(payload, guard, action, reason, tool=None):
+    """One JSONL line per loop_guard intervention in .harness/state/guard.jsonl.
+    Only for projects that already have .harness/ — in a folder without it nothing is created.
+    `action`: deny | stop | hint. Fail-open: a logging failure must never break or exit the hook."""
+    try:
+        root = project_root(payload)
+        if not os.path.isdir(os.path.join(root, ".harness")):
+            return
+        d = os.path.join(root, ".harness", "state")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "guard.jsonl")
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+               "session": payload.get("session_id"),
+               "agent": payload.get("agent_id") or "main",
+               "tool": tool if tool is not None else payload.get("tool_name"),
+               "guard": guard, "action": action, "reason": reason}
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        rotate_tail(p)
+    except Exception:  # noqa: BLE001 - a guard's log is diagnostics, not control flow
+        pass
+
+
 def log(root, rec):
     try:
         d = os.path.join(root, ".harness", "state")

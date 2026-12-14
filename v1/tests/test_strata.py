@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the minimal harness patch (Qwen3.8-Flash-Next tuning, branch qwen38fn-tune):
-gate.py leak detector, loop_guard.py deny/HARNESS_GATE/agent isolation, precompact.py plain stdout.
-bad_call.py cases live further down; all hooks must fail open (exit 0)."""
+gate.py leak detector, loop_guard.py deny/HARNESS_GATE/agent isolation, precompact.py plain stdout,
+hooks.json <-> scripts contract. All hooks must fail open (exit 0)."""
 import json
 import os
 import subprocess
@@ -13,14 +13,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(HERE, "..", "scripts")
 sys.path.insert(0, SCRIPTS)
 
-import bad_call as gate_bad  # noqa: E402
 import gate  # noqa: E402
+
+
+def clean_env(**extra):
+    """HARNESS_*/CLAUDE_* from a live session (HARNESS_LOOP_SAME_N=3) must not leak into the hooks;
+    overrides in `extra` are applied after the strip."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "CLAUDE_"))}
+    e.update(extra)
+    return e
 
 
 def run_hook(script, payload, env=None, cwd=None):
     p = subprocess.run([sys.executable, os.path.join(SCRIPTS, script)],
                        input=json.dumps(payload), capture_output=True, text=True,
-                       cwd=cwd, env={**os.environ, **(env or {})})
+                       cwd=cwd, env=clean_env(**(env or {})))
     return p
 
 
@@ -210,123 +217,6 @@ class PreCompactTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
 
 
-class BadCallTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="bc-test-")
-
-    def tearDown(self):
-        subprocess.run(["rm", "-rf", self.tmp])
-
-    def _env(self, **extra):
-        return {"TMPDIR": self.tmp, **extra}
-
-    @staticmethod
-    def _batch(session, calls):
-        return {"session_id": session, "hook_event_name": "PostToolBatch", "tool_calls": calls}
-
-    def test_resp_text_shapes(self):
-        self.assertEqual(gate_bad.resp_text("plain"), "plain")
-        self.assertEqual(gate_bad.resp_text([{"type": "text", "text": "a"}, "b"]), "a\nb")
-        self.assertEqual(gate_bad.resp_text({"text": "t"}), "t")
-        self.assertEqual(gate_bad.resp_text({"content": [{"type": "text", "text": "c"}]}), "c")
-        self.assertIn("k", gate_bad.resp_text({"k": 1}))
-
-    def test_reject_only_inside_tool_use_error(self):
-        bad = {"tool_name": "Foo", "tool_response": "<tool_use_error>Error: No such tool available: Foo</tool_use_error>"}
-        self.assertTrue(gate_bad.is_rejected(bad["tool_response"]))
-        # the same words in ordinary Read output (e.g. reading bad_call.py itself) must NOT trigger
-        ok = {"tool_name": "Read", "tool_response": "1\tError: No such tool available: Foo\n2\tInputValidationError"}
-        self.assertFalse(gate_bad.is_rejected(ok["tool_response"]))
-
-    def test_unwrapped_permission_deny(self):
-        # probe_final1 (2.1.311): settings deny arrives unwrapped, no <tool_use_error> tag
-        deny = {"tool_name": "Bash",
-                "tool_response": "Permission to use Bash with command pkill -f test_xyz has been denied."}
-        self.assertTrue(gate_bad.is_rejected(deny["tool_response"]))
-        p1 = run_hook("bad_call.py", self._batch("g6", [deny]), env=self._env())
-        self.assertEqual((p1.returncode, p1.stdout), (0, ""))  # streak 1: silent
-        p2 = run_hook("bad_call.py", self._batch("g6", [deny]), env=self._env())
-        self.assertIn("additionalContext", p2.stdout)          # streak 2: hint
-
-    def test_wrapped_permission_deny(self):
-        wrapped = {"tool_name": "Bash",
-                   "tool_response": "<tool_use_error>Permission for this Bash was denied</tool_use_error>"}
-        self.assertTrue(gate_bad.is_rejected(wrapped["tool_response"]))
-
-    def test_numbered_read_output_not_deny(self):
-        # Read output with line numbers must not trip DENY_RE even when a line looks like a deny
-        read = {"tool_name": "Read",
-                "tool_response": "   1\tPermission to use Workflow has been denied."}
-        self.assertFalse(gate_bad.is_rejected(read["tool_response"]))
-
-    def test_gate_off(self):
-        p = run_hook("bad_call.py", self._batch("g0", [{"tool_name": "X",
-                        "tool_response": "<tool_use_error>InputValidationError</tool_use_error>"}]),
-                     env=self._env(HARNESS_GATE="0"))
-        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
-
-    def test_hint_at_2(self):
-        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
-                                                     "the problem \"old_string not found\"</tool_use_error>"}
-        p1 = run_hook("bad_call.py", self._batch("g1", [bad]), env=self._env())
-        self.assertEqual((p1.returncode, p1.stdout), (0, ""))  # streak 1: silent
-        p2 = run_hook("bad_call.py", self._batch("g1", [bad]), env=self._env())
-        self.assertEqual(p2.returncode, 0)
-        out = json.loads(p2.stdout)
-        ctx = out["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("file_path", ctx)
-        self.assertIn("Read", ctx)
-        # only native tool names are suggested
-        for name in ("Read", "Edit", "Write", "Bash", "Glob", "Grep"):
-            self.assertIn(name, ctx)
-
-    def test_read_interlude_preserves_streak(self):
-        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
-                                                     "the problem \"old_string not found\"</tool_use_error>"}
-        run_hook("bad_call.py", self._batch("g2", [bad]), env=self._env())          # streak 1
-        run_hook("bad_call.py", self._batch("g2", [{"tool_name": "Read", "tool_response": "1\tx"}]),
-                 env=self._env())                                                    # clean Read: preserve
-        p = run_hook("bad_call.py", self._batch("g2", [bad]), env=self._env())      # streak 2 -> hint
-        self.assertIn("additionalContext", p.stdout)
-
-    def test_bash_interlude_resets_streak(self):
-        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
-                                                     "the problem \"old_string not found\"</tool_use_error>"}
-        run_hook("bad_call.py", self._batch("g3", [bad]), env=self._env())          # streak 1
-        run_hook("bad_call.py", self._batch("g3", [{"tool_name": "Bash", "tool_response": "ok"}]),
-                 env=self._env())                                                    # clean Bash: reset
-        p = run_hook("bad_call.py", self._batch("g3", [bad]), env=self._env())      # streak 1 again: silent
-        self.assertEqual((p.returncode, p.stdout), (0, ""))
-
-    def test_stop_at_6(self):
-        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
-                                                     "the problem \"old_string not found\"</tool_use_error>"}
-        last = None
-        for _ in range(6):
-            last = run_hook("bad_call.py", self._batch("g4", [bad]), env=self._env())
-        self.assertEqual(last.returncode, 2)
-        self.assertIn("rejected tool batches", last.stderr)
-        # measured 14.12 (probe A): exit 2 on PostToolBatch DOES stop the 2.1.311 loop
-        # (result.terminal_reason=hook_stopped, no next turn) — so exit 2 stays the stop mechanism.
-        # After the stop the state file is cleared: the next batch in the same session starts fresh.
-        nxt = run_hook("bad_call.py", self._batch("g4", [bad]), env=self._env())
-        self.assertEqual(nxt.returncode, 0)  # streak 1, not >= HINT_AT: silent again
-
-    def test_agent_id_isolation(self):
-        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError</tool_use_error>"}
-        # subagent's streak must not leak into main (and vice versa): state is keyed (session_id, agent_id)
-        run_hook("bad_call.py", {**self._batch("g5", [bad]), "agent_id": "subA"}, env=self._env())
-        run_hook("bad_call.py", {**self._batch("g5", [bad]), "agent_id": "subA"}, env=self._env())
-        p = run_hook("bad_call.py", self._batch("g5", [bad]), env=self._env())  # main, no agent_id: streak 1
-        self.assertEqual((p.returncode, p.stdout), (0, ""))
-        p2 = run_hook("bad_call.py", {**self._batch("g5", [bad]), "agent_id": "subA"}, env=self._env())
-        self.assertIn("additionalContext", p2.stdout)  # subA continues its own streak (3 >= HINT_AT)
-        # main's key is literally sid__main — the file layout must not collide
-        files = os.listdir(os.path.join(self.tmp, "claude-bad-call"))
-        self.assertTrue(any(f == "g5__main.json" for f in files), files)
-        self.assertTrue(any(f == "g5__subA.json" for f in files), files)
-
-
 class HooksContractTest(unittest.TestCase):
     """hooks.json <-> v1/scripts contract: valid JSON, every referenced script exists,
     no orphan hook scripts in scripts/ (lib.py is a library, stopdiag.py is run by the skill)."""
@@ -351,7 +241,7 @@ class HooksContractTest(unittest.TestCase):
                             referenced.add(name)
                             self.assertTrue(os.path.isfile(os.path.join(SCRIPTS, name)),
                                             f"{event} references missing {name}.py")
-        self.assertEqual(referenced, {"start.py", "gate.py", "loop_guard.py", "bad_call.py", "precompact.py"})
+        self.assertEqual(referenced, {"start.py", "gate.py", "loop_guard.py", "precompact.py"})
         on_disk = {f for f in os.listdir(SCRIPTS)
                    if f.endswith(".py") and f not in self.NOT_A_HOOK and not f.startswith("test_")}
         self.assertEqual(on_disk - referenced, set(), f"orphan hook scripts: {on_disk - referenced}")

@@ -2,7 +2,7 @@
 
 # harness-core-simple
 
-Минимальный харнесс для Claude Code: **5 хуков, 1 субагент, 2 скилла**. Всё остальное — нативный Claude Code.
+Минимальный харнесс для Claude Code: **4 хука, 1 субагент, 2 скилла**. Всё остальное — нативный Claude Code.
 Идея харнесса — **focused context**: главный контекст модели должен содержать только цель, решение и доказательства, а не шум, историю и самоповторы.
 
 ## Что такое focused context
@@ -33,7 +33,6 @@ flowchart TD
     P --> HK[hooks/hooks.json]
     HK --> S1[SessionStart → start.py]
     HK --> S2[PreToolUse → loop_guard.py]
-    HK --> S3[PostToolBatch → bad_call.py]
     HK --> S4[PreCompact → precompact.py]
     HK --> S5[Stop → gate.py]
     P --> AG[agents/digest.md]
@@ -53,11 +52,6 @@ flowchart TD
     D -- "повтор 8x / A-B цикл 3x" --> E[exit 2: вызов заблокирован]
     E --> C
     D -- ок --> C
-    C --> PB{"PostToolBatch<br/>bad_call.py"}
-    PB -- "отказ 2x подряд" --> HINT[hint: нативные инструменты и ключи]
-    HINT --> C
-    PB -- "отказ 6x подряд" --> STOP[exit 2: цикл остановлен]
-    PB -- ок --> C
     C -. "перед компакцией" .-> PC["PreCompact → precompact.py<br/>брифинг task.md в stdout"]
     PC -. -> C
     C --> F{"Stop → gate.py<br/>run .harness/verify"}
@@ -89,18 +83,15 @@ flowchart LR
     R -- нет --> OK[пропустить, счётчик блоков сброс]
     AB -- нет --> OK
 ```
-Хеширует `tool_name + payload`, поэтому Read разных диапазонов — не повтор. Пороги: `SAME_N=8` (в Strata-примере `HARNESS_LOOP_SAME_N=3`), `PAIR_CYCLES=3`, `PERIODS=(2,3,4)`, `CAP=max(SAME_N, PAIR_CYCLES*4)`; `STOP_BLOCKS=3` — на 3-м подряд заблокированном вызове гард останавливает цикл (`continue: False` + `permissionDecision: deny`) и чистит history/blocks. No-op `Edit` (`old_string == new_string`) считается отдельным ключом `noop:<hash>`: 1-й и 2-й — deny, 3-й подряд — остановка. Разрешённый вызов сбрасывает счётчик блоков. Пер-сессия и пер-агент.
+Хеширует `tool_name + payload`, поэтому Read разных диапазонов — не повтор. Пороги: `SAME_N=8` (в Strata-примере `HARNESS_LOOP_SAME_N=3`), `PAIR_CYCLES=3`, `PERIODS=(2,3,4)`, `CAP=max(SAME_N, PAIR_CYCLES*4)`; `STOP_BLOCKS=3` — на 3-м подряд заблокированном вызове гард останавливает цикл (`continue: False` + `permissionDecision: deny`) и чистит history/blocks. No-op `Edit` (`old_string == new_string`) считается отдельным ключом `noop:<hash>`: 1-й и 2-й — deny, 3-й подряд — остановка. Разрешённый вызов сбрасывает счётчик блоков. Пер-сессия и пер-агент. Каждая сработка пишется одной строкой в `.harness/state/guard.jsonl` (`action=deny|stop`); чистые вызовы не логируются.
 
-### 4. bad_call.py (PostToolBatch) — guard неверных вызовов
-Считает подряд идущие батчи с отклонёнными вызовами (`<tool_use_error>`: `No such tool`, `InputValidationError`, отказ permissions, плюс `EDIT_RE` — проваленный `Edit`: `String to replace not found` / `Found N matches of the string to replace` / `File has not been read yet`, тоже только внутри тега) плюс anchored-строку unwrapped-отказа разрешений (`Permission to use … has been denied.` — так 2.1.311 присылает deny без тега, замерено 14.12); bare-фраза в обычном выводе (например, нумерованный Read-вывод) не считает. Порог `HINT_AT=2` — подсказка с нативными инструментами и точными ключами схем; `STOP_AT=6` — exit 2, терминация цикла (замерено 14.12: `terminal_reason=hook_stopped`). State-файл изолирован по `(session_id, agent_id)` и очищается после стопа. Пауза из чистых `Read/Glob/Grep` стрик сохраняет, любая другая чистая работа — сбрасывает.
-
-### 5. precompact.py (PreCompact) — брифинг перед сжатием
+### 4. precompact.py (PreCompact) — брифинг перед сжатием
 Перед авто- или ручной компакцией печатает в stdout plain-текст ≤4000 символов (правила саммари + `.harness/task.md` + `git status --short`) — саммаризатор входит в компакцию с актуальным состоянием. На диск не пишет ничего.
 
-### 6. gate.py (Stop) — гейт результата
+### 5. gate.py (Stop) — гейт результата
 На попытке остановить сессию гоняет `.harness/verify` (bash-скрипт, которым владеет проект; exit 0 = пройдено). Провал — блок стопа с фидбеком, максимум 3 блока подряд, потом харнесс сдаётся. Обход: `HARNESS_GATE=0`. Смысл: «focused context» без гейта — просто аккуратность; гейт делает доказательства обязательными.
 
-### 7. digest (субагент) — изолятор шума
+### 6. digest (субагент) — изолятор шума
 Запускается в отдельном контексте: съедает `tail`/`grep`/тест-ран на тысячи строк, возвращает вердикт ≤20 строк + путь к сохранённому файлу. Главный контекст платит только за вердикт.
 
 Замеренные факты о субагентах (Claude Code 2.1.311, payload-захват через logging-прокси, 2026-11-27):
@@ -109,10 +100,10 @@ flowchart LR
 - На одном GPU (локальный сервер типа Strata) субагенты **не параллельны** — очередь плюс конкуренция за conversation-cache сервера: цепочка ходов субагента может вытеснить кэш основной сессии. «Параллельный рой» из kernel уместен только на облачном API.
 - Payload субагента помечен `cc_is_subagent=true`; `effort` наследуется, CLAUDE.md в messages попадает, а outputStyle/kernel в system субагента — нет (у digest свой короткий system из `digest.md`).
 
-### 8. harness-init — бутстрап проекта
+### 7. harness-init — бутстрап проекта
 `/harness-core:harness-init`: находит как проект проверяется → пишет исполняемый `.harness/verify` → task.md из шаблона → gitignore-записи → недеструктивный merge дефолтов в `.claude/settings.local.json`. Повторно — только отчёт различий, существующий verify не трогает.
 
-### 9. rethink — адверсариальный режим по вызову
+### 8. rethink — адверсариальный режим по вызову
 `/harness-core:rethink <идея>`: сверка с файлами (не с памятью) → настоящая цель vs предложенная реализация → критика → альтернативы → вердикт. `disable-model-invocation: true` — модель его не видит вообще (0 токенов до вызова), ничего не редактирует, ≤20 строк.
 
 ## Дефолты из коробки
@@ -138,5 +129,6 @@ claude --plugin-dir /path/to/harness-core-simple/v1
 /harness-core:harness-init
 ```
 
-Требования: git, python3. Минимальная совместимая версия Claude Code — **2.1.311**: `hooks.json` использует `PostToolBatch`/`PreCompact`, и на 2.1.88 весь файл хуков не проходит регистрацию (`Registered 0 hooks` — плагин грузится, но guard'ы мертвы). Проверено на 2.1.311: `claude plugin validate`, юнит-тесты (`python3 -m unittest discover -s v1/tests`), live E2E (`v1/tests/e2e/run.sh`).
+Требования: git, python3. Проверено (14.12) на **2.1.311** и на **2.1.88**: `claude plugin validate` — ✔ на обоих, live E2E (`v1/tests/e2e/run.sh`) — проходит на обоих (красный сценарий `FAIL,FAIL,FAIL,GAVE_UP`, зелёный `PASS`), юнит-тесты (`python3 -m unittest discover -s v1/tests`) — 139 тестов, OK.
+Раньше на 2.1.88 весь файл хуков не проходил регистрацию (`Registered 0 hooks` — плагин грузится, но guard'ы мертвы) из-за ключа `PostToolBatch`; после его удаления (правило эволюции: 0 реальных сработок на IQ3_XXS) совместимость с 2.1.88 восстановилась. `PreCompact` на 2.1.88 в E2E не проверялся — сценарий компакции не запускает.
 Kill switch гейта: `HARNESS_GATE=0`. Тесты: `python3 -m unittest discover -s v1/tests`.

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the low-bit guard patch (72d9777) as re-applied on main @ 4072366:
-loop_guard.py cycles of length 2..4 + STOP_BLOCKS=3 (`continue: False`) + counted no-op Edit;
-bad_call.py EDIT_RE for failed Edit calls and the safe HINT_MSG (no «перепиши файл через Write»).
+loop_guard.py cycles of length 2..4 + STOP_BLOCKS=3 (`continue: False`) + counted no-op Edit.
 All hooks must fail open (exit 0) on anything they cannot parse."""
 import json
 import os
@@ -14,13 +13,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(HERE, "..", "scripts")
 sys.path.insert(0, SCRIPTS)
 
-import bad_call  # noqa: E402
+
+def clean_env(**extra):
+    """HARNESS_*/CLAUDE_* from a live session (HARNESS_LOOP_SAME_N=3) must not leak into the hooks."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("HARNESS_", "CLAUDE_"))}
+    e.update(extra)
+    return e
 
 
 def run_hook(script, payload, env=None):
     return subprocess.run([sys.executable, os.path.join(SCRIPTS, script)],
                           input=json.dumps(payload), capture_output=True, text=True,
-                          env={**os.environ, **(env or {})})
+                          env=clean_env(**(env or {})))
 
 
 def bash(cmd, sid):
@@ -151,66 +155,6 @@ class NoopEditLoopTest(unittest.TestCase):
         p = run_hook("loop_guard.py", {**self.noop(), "agent_id": "agentB"}, env={"TMPDIR": self.tmp})
         out = json.loads(p.stdout)
         self.assertNotIn("continue", out, "agentB has its own block counter")
-
-
-class BadCallEditTest(unittest.TestCase):
-    """EDIT_RE counts failed Edits only inside <tool_use_error>; the hint must not say «rewrite via Write»."""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="lb-badcall-")
-        self.path = bad_call.state_path("bc", "main")
-
-    def tearDown(self):
-        subprocess.run(["rm", "-rf", self.tmp])
-        try:
-            os.remove(self.path)
-        except OSError:
-            pass
-
-    def env(self):
-        return {"TMPDIR": self.tmp}
-
-    def feed(self, responses):
-        calls = [{"tool_name": "Edit", "tool_response": r} for r in responses]
-        return run_hook("bad_call.py", {"session_id": "bc", "agent_id": "main", "tool_calls": calls},
-                        env=self.env())
-
-    def test_edit_failures_hint_at_2_and_stop_at_6(self):
-        errs = ["<tool_use_error>String to replace not found in file.\nold_string: x</tool_use_error>",
-                "<tool_use_error>Found 2 matches of the string to replace, but replace_all=false</tool_use_error>",
-                "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"]
-        p1 = self.feed([errs[0]])
-        self.assertEqual((p1.returncode, p1.stdout), (0, ""), "1 bad batch: no hint yet")
-        p2 = self.feed([errs[1]])
-        out = json.loads(p2.stdout)
-        self.assertEqual(out["hookSpecificOutput"]["additionalContext"], bad_call.HINT_MSG)
-        stopped = None
-        for e in errs + errs:  # streak 2 -> 6 = STOP_AT
-            p = self.feed([e])
-            if p.returncode == 2:
-                stopped = p
-                break
-        self.assertIsNotNone(stopped, "failed Edits must reach STOP_AT=6 and stop the loop")
-        self.assertIn("rejected tool batches", stopped.stderr)
-
-    def test_plain_bash_output_with_edit_phrases_not_counted(self):
-        noise = "edit gate.py: String to replace not found happened earlier, now fixed. exit 0"
-        for _ in range(8):
-            p = self.feed([{"content": [{"type": "text", "text": noise}]}])
-            self.assertEqual((p.returncode, p.stdout), (0, ""), "bare phrases in normal output must not count")
-
-    def test_hint_has_no_write_rewrite_advice(self):
-        low = bad_call.HINT_MSG.lower()
-        self.assertNotIn("переписывай файл целиком", low)
-        self.assertIn("read(file_path, offset, limit)", low)
-        self.assertIn("3–5 уникальных строк", low)
-        self.assertIn("grep -rn", low)
-
-    def test_edit_re_is_anchored(self):
-        self.assertTrue(bad_call.EDIT_RE.match("String to replace not found in file."))
-        self.assertTrue(bad_call.EDIT_RE.match("Found 12 matches of the string to replace"))
-        self.assertTrue(bad_call.EDIT_RE.match("File has not been read yet."))
-        self.assertIsNone(bad_call.EDIT_RE.match("note: String to replace not found earlier"))
 
 
 if __name__ == "__main__":
