@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PostToolBatch guard: counts consecutive batches that contain rejected tool calls
-(<tool_use_error>, plus the anchored unwrapped permission-deny line) and nudges the model back
+(<tool_use_error> — wrong tool/InputValidationError, failed Edit, plus the anchored unwrapped
+permission-deny line) and nudges the model back
 to native tools — a bare phrase in ordinary tool output never counts, so Read-ing this file is safe.
 - HINT_AT (2): inject additionalContext with native names and corrected schema keys.
 - STOP_AT (6): block the loop before the next model call (stderr becomes the reason).
@@ -24,12 +25,17 @@ REJECT_RE = re.compile(r"InputValidationError|Error: No such tool(?: available)?
 # PostToolBatch tool_response ("Permission to use Bash with command ... has been denied."),
 # with no <tool_use_error> tag — anchored match so numbered Read output cannot match.
 DENY_RE = re.compile(r"^\s*Permission (?:to use .+ has been|for this .+ was) denied")
+# measured low-bit session (14.12): a failed Edit is the most common rejected call and arrives tagged;
+# anchored so that an ordinary Read/Edit output naming the same phrases does not count.
+EDIT_RE = re.compile(r"^\s*(?:String to replace not found|Found \d+ matches of the string to replace|"
+                     r"File has not been read yet)")
 
 HINT_MSG = ("Harness hint: подряд идущие вызовы инструментов отклоняются (see <tool_use_error> above). "
-            "Используй только объявленные нативные инструменты Read/Edit/Write/Bash/Glob/Grep с точными "
-            "ключами схем: Read/Edit/Write: file_path; Bash: command; Grep/Glob: pattern; "
-            "не создавай алиасов-обёрток. "
-            "Перед Edit перечитай целевой участок через Read(file_path, offset, limit).")
+            "Вызывай только инструменты, объявленные в этой сессии, с точными ключами схем: "
+            "Read/Edit/Write: file_path; Bash: command (Grep/Glob — только если объявлены, иначе "
+            "grep -rn / find через Bash); не создавай алиасов-обёрток. "
+            "Перед Edit перечитай участок через Read(file_path, offset, limit) и сузь old_string до "
+            "3–5 уникальных строк с точными отступами (целиком через Write переписывай только небольшой файл).")
 STOP_MSG = ("Harness guard stopped the loop: %d rejected tool batches in a row (last errors above). "
             "Не повторяй тот же вызов: перечитай контекст (Read), используй уже полученный вывод "
             "и нативные инструменты (Read/Edit/Write/Bash/Glob/Grep) с точными ключами, либо спроси оператора.")
@@ -51,11 +57,11 @@ def resp_text(r):
 
 
 def is_rejected(tool_response):
-    """REJECT_RE inside <tool_use_error> blocks, plus DENY_RE anchored at the very start of the
-    response (the unwrapped permission-deny shape). Bare phrases elsewhere never count."""
+    """REJECT_RE or EDIT_RE inside <tool_use_error> blocks, plus DENY_RE anchored at the very start of
+    the response (the unwrapped permission-deny shape). Bare phrases elsewhere never count."""
     text = resp_text(tool_response)
     for inner in TOOL_ERROR_RE.findall(text):
-        if REJECT_RE.search(inner):
+        if REJECT_RE.search(inner) or EDIT_RE.match(inner):
             return True
     return bool(DENY_RE.match(text))
 

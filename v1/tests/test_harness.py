@@ -398,7 +398,7 @@ class LoopGuardTests(unittest.TestCase):
             self.assertEqual(0, self.bash("cmd" + seq)[0])
         code, err = self.bash("cmdB")
         self.assertEqual(2, code)
-        self.assertIn("alternating", err)
+        self.assertIn("cycles of length 2", err)  # 3 cycles of the A-B pair (PERIODS 2..4)
         self.assertEqual(2, self.bash("cmdB")[0])
 
     def test_tdd_pattern_allowed(self):

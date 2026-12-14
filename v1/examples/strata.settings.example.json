@@ -1,5 +1,6 @@
 {
   "language": "Russian",
+  "effortLevel": "medium",
   "env": {
     "ANTHROPIC_BASE_URL": "http://YOUR_STRATA_HOST:8080",
     "ANTHROPIC_AUTH_TOKEN": "local-dummy",
@@ -25,6 +26,8 @@
   },
   "permissions": {
     "defaultMode": "bypassPermissions",
-    "deny": ["Workflow", "ScheduleWakeup", "ListAgents", "ReportFindings"]
+    "deny": ["Workflow", "ScheduleWakeup", "ListAgents", "ReportFindings", "CronCreate", "CronDelete",
+             "CronList", "EnterWorktree", "ExitWorktree", "Monitor", "NotebookEdit", "SendMessage",
+             "WebFetch", "WebSearch"]
   }
 }

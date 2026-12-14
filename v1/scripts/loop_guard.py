@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""PreToolUse loop guard: blocks 8 identical calls or 3 alternating A-B cycles in a row."""
+"""PreToolUse loop guard: blocks 8 identical calls or 3 cycles of length 2..4 in a row.
+
+Two-stage response (measured low-bit session, 14.12): the 1st and 2nd hit only block the call
+(stderr + exit 2 / permissionDecision deny); the 3rd consecutive block stops the loop outright
+(`continue: False`) and clears the guard state so the next run in the session starts clean.
+HARNESS_GATE=0 -> the guard never intervenes. State is isolated per (session_id, agent_id).
+"""
 import hashlib, json, os, re, sys, tempfile
 
 if hasattr(sys.stdin, "reconfigure"):
@@ -9,8 +15,10 @@ try:  # a non-numeric env must not kill the hook (fail-open to the default)
     SAME_N = max(2, int(os.environ.get("HARNESS_LOOP_SAME_N", "8")))
 except ValueError:
     SAME_N = 8  # default 8; settings example sets 3
-PAIR_CYCLES = 3  # A,B,A,B,A,B
-CAP = max(SAME_N, PAIR_CYCLES * 2)  # history must be long enough for the same-loop window
+PAIR_CYCLES = 3  # A,B,A,B,A,B — and the same for periods 3 and 4
+PERIODS = (2, 3, 4)
+CAP = max(SAME_N, PAIR_CYCLES * max(PERIODS))  # history long enough for either window
+STOP_BLOCKS = 3  # 3 consecutive blocked calls = the model is ignoring the guard
 
 try:
     d = json.load(sys.stdin)
@@ -18,17 +26,8 @@ try:
         sys.exit(0)  # baseline measurement: the guard must not intervene
     name = d.get("tool_name") or ""
     inp = d.get("tool_input") or {}
-    if (name == "Edit" and isinstance(inp, dict)
-            and isinstance(inp.get("old_string"), str) and isinstance(inp.get("new_string"), str)
-            and inp["old_string"] == inp["new_string"]):
-        # a no-op Edit can never change the file: deny it right away, before any history is touched
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "Edit с old_string == new_string ничего не меняет; "
-                                        "перечитай файл через Read(file_path, offset, limit) и повтори с реальным old_string."}}))
-        sys.exit(0)
     if name == "Bash":
-        payload = (inp.get("command") or "").strip()
+        payload = (inp.get("command") or "").strip() if isinstance(inp, dict) else ""
         if not payload:
             sys.exit(0)
     else:
@@ -39,36 +38,126 @@ try:
 except Exception:
     sys.exit(0)
 
-path = os.path.join(tempfile.gettempdir(), "claude-loop-guard", f"{sid}__{aid}.json")
-hist = []
-try:
-    with open(path, encoding="utf-8") as f:
-        old = json.load(f)
-        if isinstance(old, list):
-            hist = old[-CAP:]
-except (OSError, ValueError):
-    pass
+dir_ = os.path.join(tempfile.gettempdir(), "claude-loop-guard")
+path = os.path.join(dir_, f"{sid}__{aid}.json")
+blocks_path = os.path.join(dir_, f"{sid}__{aid}.blocks.json")
 
+
+def deny(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def load_history():
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        return old[-CAP:] if isinstance(old, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def bump_blocks(key):
+    """Consecutive blocks of the same loop (one counter per agent); a different key restarts at 1."""
+    prev = 0
+    try:
+        with open(blocks_path, encoding="utf-8") as f:
+            old = json.load(f)
+        if isinstance(old, dict) and old.get("key") == key:
+            prev = int(old.get("count", 0))
+    except (OSError, ValueError):
+        pass
+    return prev + 1
+
+
+def just_blocked():
+    """The hash the guard blocked last time, or None. Retrying exactly that call is a block too:
+    the model ignored the guard even though the cycle pattern itself no longer matches."""
+    try:
+        with open(blocks_path, encoding="utf-8") as f:
+            old = json.load(f)
+        if isinstance(old, dict) and int(old.get("count", 0)) > 0:
+            return old.get("last_blocked")
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def save_json(target, obj):
+    try:
+        os.makedirs(dir_, exist_ok=True)
+        tmp = f"{target}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, target)
+    except OSError:
+        pass
+
+
+def clear_state():
+    for p in (path, blocks_path):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+# a no-op Edit can never change the file: it is denied, but it is counted too — a model that repeats
+# the same old_string == new_string three times is in a loop, exactly like an identical-call loop.
+if (name == "Edit" and isinstance(inp, dict)
+        and isinstance(inp.get("old_string"), str) and isinstance(inp.get("new_string"), str)
+        and inp["old_string"] == inp["new_string"]):
+    reason = ("Edit с old_string == new_string ничего не меняет; "
+              "перечитай файл через Read(file_path, offset, limit) и повтори с реальным old_string.")
+    n = bump_blocks(f"noop:{h}")
+    if n >= STOP_BLOCKS:
+        clear_state()
+        out = deny(reason)
+        out["continue"] = False
+        out["stopReason"] = f"loop guard stopped: {STOP_BLOCKS} consecutive no-op Edit calls ignored"
+        print(json.dumps(out))
+    else:
+        save_json(blocks_path, {"key": f"noop:{h}", "count": n})
+        print(json.dumps(deny(reason)))
+    sys.exit(0)
+
+hist = load_history()
 cand = (hist + [h])[-CAP:]
 same_loop = len(cand) >= SAME_N and len(set(cand[-SAME_N:])) == 1
-ab_len = PAIR_CYCLES * 2
-ab_loop = (len(cand) >= ab_len and cand[-2] != cand[-1]
-           and cand[-ab_len:] == cand[-2:] * PAIR_CYCLES)
+period_loop, period = False, 0
+for p in PERIODS:
+    need = PAIR_CYCLES * p
+    if len(cand) >= need and len(set(cand[-p:])) == p and cand[-need:] == cand[-p:] * PAIR_CYCLES:
+        period_loop, period = True, p
+        break
 
-if same_loop or ab_loop:
-    kind = f"{SAME_N} identical calls" if same_loop else f"{PAIR_CYCLES} alternating A-B cycles"
+again = just_blocked() == h
+if same_loop or period_loop or again:
+    if same_loop:
+        kind = f"{SAME_N} identical calls"
+    elif period_loop:
+        kind = f"{PAIR_CYCLES} cycles of length {period}"
+    else:
+        kind = "a repeat of the call just blocked"
+    save_json(path, cand)  # a blocked retry belongs to the history: it keeps the cycle in phase
+    n = bump_blocks("loop")  # one counter per agent: a period-2 and a period-3 loop are the same loop
+    if n >= STOP_BLOCKS:
+        clear_state()
+        out = deny(f"Loop guard stopped the session: {kind} in a row, {n} blocked calls in a row.")
+        out["continue"] = False
+        out["stopReason"] = f"loop guard stopped: {kind} in a row ({n} consecutive blocked calls)"
+        print(json.dumps(out))
+        sys.exit(0)
+    save_json(blocks_path, {"key": "loop", "count": n, "last_blocked": h})
     sys.stderr.write(
-        f"Loop guard blocked {name} ({kind} in a row). "
+        f"Loop guard blocked {name} ({kind} in a row, block {n}/{STOP_BLOCKS}). "
         "Stop repeating: use the output you already got, change approach, or ask the operator.\n"
     )
     sys.exit(2)
 
+save_json(path, cand)  # history is kept: identical calls must accumulate across allowed calls
 try:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cand, f)
-    os.replace(tmp, path)
+    os.remove(blocks_path)  # an allowed call proves the model moved on: the block count resets
 except OSError:
     pass
 sys.exit(0)

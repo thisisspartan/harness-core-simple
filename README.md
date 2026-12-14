@@ -81,16 +81,18 @@ flowchart TD
 flowchart LR
     T[вызов инструмента] --> H["hash = tool_name + payload"]
     H --> R{тот же хеш<br/>8 раз подряд?}
-    R -- да --> X["exit 2 + stderr<br/>вызов заблокирован"]
-    H --> AB{A-B-A-B...<br/>3 цикла?}
+    R -- да --> X["блок 1..2: exit 2 + stderr<br/>(no-op Edit: permissionDecision deny)"]
+    H --> AB{3 цикла длины 2..4?<br/>A-B-A-B-A-B, A-B-C x3, ...}
     AB -- да --> X
-    R -- нет --> OK[пропустить]
+    X --> C{3-й подряд блок<br/>того же цикла?}
+    C -- да --> S["`continue: False` + deny<br/>state очищен"]
+    R -- нет --> OK[пропустить, счётчик блоков сброс]
     AB -- нет --> OK
 ```
-Хеширует `tool_name + payload`, поэтому Read разных диапазонов — не повтор. Только блок (exit 2), ничего не добавляет в контекст. Пороги: SAME_N=8, PAIR_CYCLES=3, пер-сессия и пер-агент.
+Хеширует `tool_name + payload`, поэтому Read разных диапазонов — не повтор. Пороги: `SAME_N=8` (в Strata-примере `HARNESS_LOOP_SAME_N=3`), `PAIR_CYCLES=3`, `PERIODS=(2,3,4)`, `CAP=max(SAME_N, PAIR_CYCLES*4)`; `STOP_BLOCKS=3` — на 3-м подряд заблокированном вызове гард останавливает цикл (`continue: False` + `permissionDecision: deny`) и чистит history/blocks. No-op `Edit` (`old_string == new_string`) считается отдельным ключом `noop:<hash>`: 1-й и 2-й — deny, 3-й подряд — остановка. Разрешённый вызов сбрасывает счётчик блоков. Пер-сессия и пер-агент.
 
 ### 4. bad_call.py (PostToolBatch) — guard неверных вызовов
-Считает подряд идущие батчи с отклонёнными вызовами (`<tool_use_error>`: `No such tool`, `InputValidationError`, отказ permissions — только внутри тега) плюс anchored-строку unwrapped-отказа разрешений (`Permission to use … has been denied.` — так 2.1.311 присылает deny без тега, замерено 14.12); bare-фраза в обычном выводе (например, нумерованный Read-вывод) не считает. Порог `HINT_AT=2` — подсказка с нативными инструментами и точными ключами схем; `STOP_AT=6` — exit 2, терминация цикла (замерено 14.12: `terminal_reason=hook_stopped`). State-файл изолирован по `(session_id, agent_id)` и очищается после стопа. Пауза из чистых `Read/Glob/Grep` стрик сохраняет, любая другая чистая работа — сбрасывает.
+Считает подряд идущие батчи с отклонёнными вызовами (`<tool_use_error>`: `No such tool`, `InputValidationError`, отказ permissions, плюс `EDIT_RE` — проваленный `Edit`: `String to replace not found` / `Found N matches of the string to replace` / `File has not been read yet`, тоже только внутри тега) плюс anchored-строку unwrapped-отказа разрешений (`Permission to use … has been denied.` — так 2.1.311 присылает deny без тега, замерено 14.12); bare-фраза в обычном выводе (например, нумерованный Read-вывод) не считает. Порог `HINT_AT=2` — подсказка с нативными инструментами и точными ключами схем; `STOP_AT=6` — exit 2, терминация цикла (замерено 14.12: `terminal_reason=hook_stopped`). State-файл изолирован по `(session_id, agent_id)` и очищается после стопа. Пауза из чистых `Read/Glob/Grep` стрик сохраняет, любая другая чистая работа — сбрасывает.
 
 ### 5. precompact.py (PreCompact) — брифинг перед сжатием
 Перед авто- или ручной компакцией печатает в stdout plain-текст ≤4000 символов (правила саммари + `.harness/task.md` + `git status --short`) — саммаризатор входит в компакцию с актуальным состоянием. На диск не пишет ничего.
@@ -121,7 +123,7 @@ flowchart LR
 
 `/harness-init` мержит их в `.claude/settings.local.json` проекта, значения оператора не перезаписывает. Тот же набор — в `settings.example.json` (для `launch.sh`): это общий шаблон (`http://127.0.0.1:8080`, `your-model-id`, `131072`), он не является профилем Strata.
 Приоритеты: `--settings` (флаг `launch.sh`) > `.claude/settings.local.json` > `.claude/settings.json` > `~/.claude/settings.json`. Через `launch.sh` язык/стиль менять в его settings-файле.
-Для локальной **Strata / Qwen3.8** канонический конфиг — `cp v1/examples/strata.settings.example.json settings.json` (в нём уже `131072`, `DISABLE_1M_CONTEXT`, `AUTOCOMPACT_PCT_OVERRIDE=70`, `ENABLE_TOOL_SEARCH=false`, `HARNESS_LOOP_SAME_N=3`, `defaultMode: bypassPermissions`); общий шаблон для этой связки не подходит.
+Для локальной **Strata / Qwen3.8-Flash-Next** канонический конфиг — `cp v1/examples/strata.settings.example.json settings.json` (в нём уже `effortLevel: medium`, `131072`, `DISABLE_1M_CONTEXT`, `AUTOCOMPACT_PCT_OVERRIDE=70`, `ENABLE_TOOL_SEARCH=false`, `HARNESS_LOOP_SAME_N=3`, `defaultMode: bypassPermissions` и `permissions.deny` на 14 инструментов фона: `Workflow, ScheduleWakeup, ListAgents, ReportFindings, Cron*, EnterWorktree, ExitWorktree, Monitor, NotebookEdit, SendMessage, WebFetch, WebSearch`); общий шаблон для этой связки не подходит. Профиль модели — `v1/examples/strata-qwen38fn.model.example.json` (`Qwen4` в этом репо не описывается).
 
 ## Установка и запуск
 
