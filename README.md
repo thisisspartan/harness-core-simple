@@ -119,8 +119,9 @@ flowchart LR
 { "effortLevel": "medium", "outputStyle": "Concise", "language": "Russian" }
 ```
 
-`/harness-init` мержит их в `.claude/settings.local.json` проекта, значения оператора не перезаписывает. Тот же набор — в `settings.example.json` (для `launch.sh`).
+`/harness-init` мержит их в `.claude/settings.local.json` проекта, значения оператора не перезаписывает. Тот же набор — в `settings.example.json` (для `launch.sh`): это общий шаблон (`http://127.0.0.1:8080`, `your-model-id`, `131072`), он не является профилем Strata.
 Приоритеты: `--settings` (флаг `launch.sh`) > `.claude/settings.local.json` > `.claude/settings.json` > `~/.claude/settings.json`. Через `launch.sh` язык/стиль менять в его settings-файле.
+Для локальной **Strata / Qwen3.8** канонический конфиг — `cp v1/examples/strata.settings.example.json settings.json` (в нём уже `131072`, `DISABLE_1M_CONTEXT`, `AUTOCOMPACT_PCT_OVERRIDE=70`, `ENABLE_TOOL_SEARCH=false`, `HARNESS_LOOP_SAME_N=3`, `defaultMode: bypassPermissions`); общий шаблон для этой связки не подходит.
 
 ## Установка и запуск
 

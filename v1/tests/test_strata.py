@@ -65,6 +65,22 @@ class LeakReasonTest(unittest.TestCase):
         self.assertEqual(gate.leak_reason("<function=Read><parameter=path>"), "layout_leak")      # followed by <parameter
         self.assertEqual(gate.leak_reason("<function=Read></function>"), "layout_leak")           # followed by </function>
 
+    def test_invoke_parameter_arrow_prose_ok(self):
+        # 14.12 audit P2: `<=x>`, `<invoke ...name=` and `<parameter...>` are anchored the same way as
+        # <function=...> — prose mentioning them without backticks is not blocked. Not [^>]*>\s*\S:
+        # that would match «<parameter=cmd> без».
+        self.assertIsNone(gate.leak_reason("В прозе упомянут <parameter=cmd> без бэктиков."))
+        self.assertIsNone(gate.leak_reason('В прозе упомянут <invoke name="Read"> без бэктиков.'))
+        self.assertIsNone(gate.leak_reason("В прозе упомянут <=Read> без бэктиков."))
+        # real leaks: line start
+        self.assertEqual(gate.leak_reason("тут\n<parameter=cmd>ls"), "layout_leak")
+        self.assertEqual(gate.leak_reason('тут\n<invoke name="Read">'), "layout_leak")
+        self.assertEqual(gate.leak_reason("тут\n<=Read>"), "layout_leak")
+        # real leaks: closing context on the same line
+        self.assertEqual(gate.leak_reason("текст <parameter=cmd>ls</parameter> дальше"), "layout_leak")
+        self.assertEqual(gate.leak_reason('текст <invoke name="Read">f</invoke> дальше'), "layout_leak")
+        self.assertEqual(gate.leak_reason("текст <=Read><=path> дальше"), "layout_leak")
+
 
 class LeadinBgTest(unittest.TestCase):
     """T4 rep3 (14.12): async subagent still running, reply closes with a future promise."""
