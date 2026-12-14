@@ -57,7 +57,11 @@ BOX_RE = re.compile(r"(?m)^\s*[-*] \[ \]")
 # prose that merely mentions "<tool_call>" mid-sentence (no backticks) must NOT be blocked.
 # `</?function_calls>` is anchored (line start) or requires a following <invoke — otherwise ordinary
 # Russian prose that merely mentions the tag would be blocked (measured 14.12, T4 caveat).
-LEAK_RE = re.compile(r"(?m)(?:^[ \t]*</?tool_call>|<tool_call>\s*(?:</?[\w:=]|[\{\[])|(?:^[ \t]*</?function_calls>|<function_calls>\s*<invoke)|<function[=:]\s*[\w.\-]+>|<=[\w.\-]+>|<invoke\b[^>]*\bname=|<parameter(?:=[\w.\-]+|\s+name=))")
+# `<function=...>` is anchored the same way (line start, or a following <parameter / </function>):
+# prose that merely mentions `<function=Read>` without backticks must not block the stop.
+LEAK_RE = re.compile(r"(?m)(?:^[ \t]*</?tool_call>|<tool_call>\s*(?:</?[\w:=]|[\{\[])|(?:^[ \t]*</?function_calls>|<function_calls>\s*<invoke)"
+                     r"|(?:^[ \t]*<function[=:]\s*[\w.\-]+>|<function[=:]\s*[\w.\-]+>\s*(?:<parameter|</function>))"
+                     r"|<=[\w.\-]+>|<invoke\b[^>]*\bname=|<parameter(?:=[\w.\-]+|\s+name=))")
 CODE_RE = re.compile(r"```.*?```|~~~.*?~~~|`[^`\n]*`", re.DOTALL)
 
 LEADIN_MSG = ("Ты оборвал ход на подводке без вызова инструмента. Вызови нужный инструмент прямо сейчас "
