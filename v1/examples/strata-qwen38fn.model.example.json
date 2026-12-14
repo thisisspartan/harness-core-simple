@@ -1,0 +1,8 @@
+{
+  "undeclared_tool_calls": "call",
+  "tool_call_recovery": true,
+  "tool_markup_retry": true,
+  "anthropic_thinking": "on_request",
+  "reasoning_close_retry": true,
+  "args": ["--conversation-cache-min-tokens", "2048"]
+}

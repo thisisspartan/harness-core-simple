@@ -10,5 +10,5 @@ Minimal harness for Claude Code. Three hooks, one subagent, one skill. Everythin
 - **/harness-core:stopdiag**: when the operator says the agent stopped or stalled, classifies the stop from `.harness/state` logs (`CLASS` codes; knowledge base in `docs/STOP-DIAGNOSIS.md`).
 
 Install: `claude plugin install` from your marketplace, or `claude --plugin-dir /path/to/harness-core`.
-Requires git and python3. Verified on Claude Code 2.1.311: unit tests, `claude plugin validate`, live E2E (`tests/e2e/run.sh`) incl. SessionStart on startup, resume, compact. Kill switch: `HARNESS_GATE=0`. Tests: `python3 -m unittest discover -s tests`.
+Requires git and python3. Minimum verified Claude Code version: **2.1.311** — `hooks.json` uses `PostToolBatch`/`PreCompact`, and on 2.1.88 the whole hooks file fails validation with `Registered 0 hooks` (silent: the plugin loads but guards are dead). Run unit tests, `claude plugin validate` and live E2E (`tests/e2e/run.sh`) only on 2.1.311. Kill switch: `HARNESS_GATE=0`. Tests: `python3 -m unittest discover -s tests`.
 Local model server: see `examples/local-server.settings.example.json` and pass it with `--settings`.
