@@ -36,7 +36,8 @@ SHORT_TEXT_CHARS = 240       # a whole reply this short can still be a promise-o
 LEADIN_ENDS = (":", "...", "…")
 _RU_VERBS = (r"запущу|проверю|сделаю|посмотрю|прочитаю|напишу|исправлю|добавлю|выполню|начну|продолжу|попробую|"
              r"запускаю|проверяю|смотрю|читаю|пишу|исправляю|добавляю|выполняю|начинаю|продолжаю|перейду|займусь|"
-             r"обновлю|создам|найду|разберу|соберу|прогоню|приступаю|приступлю|применю|починю|вызову|открою|сверю|посчитаю")
+             r"обновлю|создам|найду|разберу|соберу|прогоню|приступаю|приступлю|применю|починю|вызову|открою|сверю|посчитаю|"
+             r"пришлю|сообщу|вышлю|вернусь")
 _RU_FILLER = r"(?:отлично|хорошо|понял[а]?|ок|окей|итак|теперь|сейчас|дальше|далее|затем|потом|сначала|и)"
 PROMISE_RE = re.compile(  # verb-based: «Сейчас всё работает» must NOT match, «Теперь проверю» must
     r"^\W*(?:" + _RU_FILLER + r"\W+){0,3}(?:(?:" + _RU_VERBS + r")\b|давай(?:те)?\b)"
@@ -51,8 +52,18 @@ WAIT_RE = re.compile(r"(ОЖИДАН|WAITING|BLOCKED|ОПЕРАТОР)", re.IGNO
 STATUS_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:Status|Phase):\s*(.*)$")
 BOX_RE = re.compile(r"(?m)^\s*[-*] \[ \]")
 
+# Layout-leak detector: raw tool markup that leaked into the visible reply (a driver model emitting
+# pseudo-tool text instead of a real tool_use). Patterns are inline-structure-based on purpose:
+# prose that merely mentions "<tool_call>" mid-sentence (no backticks) must NOT be blocked.
+# `</?function_calls>` is anchored (line start) or requires a following <invoke — otherwise ordinary
+# Russian prose that merely mentions the tag would be blocked (measured 14.12, T4 caveat).
+LEAK_RE = re.compile(r"(?m)(?:^[ \t]*</?tool_call>|<tool_call>\s*(?:</?[\w:=]|[\{\[])|(?:^[ \t]*</?function_calls>|<function_calls>\s*<invoke)|<function[=:]\s*[\w.\-]+>|<=[\w.\-]+>|<invoke\b[^>]*\bname=|<parameter(?:=[\w.\-]+|\s+name=))")
+CODE_RE = re.compile(r"```.*?```|~~~.*?~~~|`[^`\n]*`", re.DOTALL)
+
 LEADIN_MSG = ("Ты оборвал ход на подводке без вызова инструмента. Вызови нужный инструмент прямо сейчас "
               "или дай законченный итог (не заканчивай на ':' / '...', не обещай «сейчас проверю» без результата).")
+LEAK_MSG = ("В видимом ответе обнаружена сырая разметка вызова инструмента (псевдо-tool_use текстом). "
+            "Инструменты вызываются только штатным механизмом: вызови настоящий инструмент либо дай итог без разметки.")
 EMPTY_MSG = ("Последний ход не содержит видимого текста вообще. Либо вызови инструмент, либо дай полный ответ.")
 TASK_MSG = ("Задача по .harness/task.md ещё активна. Либо доделай и закрой чекбоксы/поставь Status: ВЫПОЛНЕНО, "
             "либо явно зафиксируй Status: ОЖИДАНИЕ ОПЕРАТОРА (с вопросом оператору).")
@@ -119,7 +130,10 @@ def last_assistant_text(path):
         return None
 
 
-def leadin_reason(text):
+TAIL_PROMISE_RE = re.compile(r"\b(?:пришлю|сообщу|вышлю|вернусь|опишу|расскажу|отправлю|отчитаю)\b", re.I)
+
+
+def leadin_reason(text, bg_open=False):
     if text is None:
         return None
     t = text.strip()
@@ -132,6 +146,23 @@ def leadin_reason(text):
         return "truncated_leadin"
     if len(t) <= SHORT_TEXT_CHARS and len(t.splitlines()) <= 2 and PROMISE_RE.search(t):
         return "truncated_leadin"
+    if bg_open and len(t) <= SHORT_TEXT_CHARS and TAIL_PROMISE_RE.search(last) and not DONE_RE.search(t):
+        # measured 14.12 (T4 rep3): an async subagent is still running and the reply closes with a
+        # future promise («вердикт пришлю сразу») — that is a lead-in with a different verb, not a result
+        return "truncated_leadin"
+    return None
+
+
+def leak_reason(text):
+    """Raw tool markup in the visible reply -> reason. Fenced code is stripped first; a leak that only
+    fills code fences (no prose at all) is still a leak — the turn produced nothing but pseudo-tool text."""
+    if not text:
+        return None
+    outside = CODE_RE.sub("", text)
+    if LEAK_RE.search(outside):
+        return "layout_leak"
+    if not outside.strip() and LEAK_RE.search(text):
+        return "layout_leak"
     return None
 
 
@@ -281,9 +312,14 @@ def main():
             txt, src = lam, "payload"
         else:
             txt = last_assistant_text(payload.get("transcript_path"))
-        r = leadin_reason(txt)
+        bg = payload.get("background_tasks")
+        bg_open = bool(bg) if isinstance(bg, list) else False
+        r = leadin_reason(txt, bg_open=bg_open)
         if r:
             reasons.append(r)
+        lr = leak_reason(txt)
+        if lr:
+            reasons.append(lr)
         tr = task_reason(root)
         if tr:
             reasons.append(tr)
@@ -293,7 +329,8 @@ def main():
     if reasons:
         n = bump_fails(root, sess, st, {"kind": "detector", "reasons": reasons, "res": "BLOCK"})
         if n is not None:
-            msgs = {"truncated_leadin": LEADIN_MSG, "empty_turn": EMPTY_MSG, "task_incomplete": TASK_MSG}
+            msgs = {"truncated_leadin": LEADIN_MSG, "empty_turn": EMPTY_MSG, "task_incomplete": TASK_MSG,
+                    "layout_leak": LEAK_MSG}
             print(json.dumps({"decision": "block", "reason": "; ".join(reasons) + " (attempt %d/%d). %s"
                               % (n, MAX_BLOCKS, " ".join(msgs[r] for r in reasons))}))
             return

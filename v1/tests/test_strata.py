@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Unit tests for the minimal harness patch (Qwen3.8-Flash-Next tuning, branch qwen38fn-tune):
+gate.py leak detector, loop_guard.py deny/HARNESS_GATE/agent isolation, precompact.py plain stdout.
+bad_call.py cases live further down; all hooks must fail open (exit 0)."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(HERE, "..", "scripts")
+sys.path.insert(0, SCRIPTS)
+
+import bad_call as gate_bad  # noqa: E402
+import gate  # noqa: E402
+
+
+def run_hook(script, payload, env=None, cwd=None):
+    p = subprocess.run([sys.executable, os.path.join(SCRIPTS, script)],
+                       input=json.dumps(payload), capture_output=True, text=True,
+                       cwd=cwd, env={**os.environ, **(env or {})})
+    return p
+
+
+class LeakReasonTest(unittest.TestCase):
+    def test_inline_leaks(self):
+        self.assertEqual(gate.leak_reason("<tool_call><function=read_file>"), "layout_leak")
+        self.assertEqual(gate.leak_reason("<tool_call></tool_call>"), "layout_leak")
+        self.assertEqual(gate.leak_reason("<function= Read>"), "layout_leak")
+        self.assertEqual(gate.leak_reason('<invoke name="calc">'), "layout_leak")
+        self.assertEqual(gate.leak_reason("<invoke\nname=\"calc\">"), "layout_leak")
+        self.assertEqual(gate.leak_reason("abc\n</tool_call>"), "layout_leak")  # ^[ \t]* alt
+        self.assertEqual(gate.leak_reason("<parameter=cmd>ls</parameter>"), "layout_leak")
+        self.assertEqual(gate.leak_reason("<parameter name=\"cmd\">ls"), "layout_leak")
+        self.assertEqual(gate.leak_reason("<tool_call>\n{\"file_path\": \"x\"}"), "layout_leak")
+
+    def test_fenced_only_is_leak(self):
+        # only pseudo-tool text inside fences, no prose at all -> the turn produced nothing real
+        self.assertEqual(gate.leak_reason("```text\n<tool_call><function=Read>\n```"), "layout_leak")
+
+    def test_fenced_with_prose_ok(self):
+        # discussing leaked markup inside a code sample, with real prose around -> fine
+        text = "Разобрал вывод:\n```\n<tool_call><function=Read>\n```\nВывод: движок вернул тег."
+        self.assertIsNone(gate.leak_reason(text))
+
+    def test_prose_mention_ok(self):
+        # mid-sentence mention of <tool_call> (no backticks) must NOT be blocked
+        self.assertIsNone(gate.leak_reason("Модель иногда печатает <tool_call> тегами вместо вызова."))
+        self.assertIsNone(gate.leak_reason("См. абзац про alternative markup в отчёте."))
+        # 14.12 fix: `</?function_calls>` is anchored (line start) or needs a following <invoke, so
+        # Russian prose merely mentioning the tag is no longer blocked (the old "accepted caveat").
+        self.assertIsNone(gate.leak_reason("Проблема была в </function_calls> разметке."))
+        self.assertEqual(gate.leak_reason("Проблема была здесь\n</function_calls> вот тут"), "layout_leak")
+        self.assertEqual(gate.leak_reason("<function_calls><invoke name=\"read_file\">"), "layout_leak")
+        self.assertIsNone(gate.leak_reason(None))
+        self.assertIsNone(gate.leak_reason(""))
+
+
+class LeadinBgTest(unittest.TestCase):
+    """T4 rep3 (14.12): async subagent still running, reply closes with a future promise."""
+
+    def test_bg_promise_blocked(self):
+        text = "Субагент запущен и читает лог noisy.log, вердикт одной строкой пришлю сразу по его завершении."
+        self.assertIsNone(gate.leadin_reason(text))  # without background tasks: a normal report
+        self.assertEqual(gate.leadin_reason(text, bg_open=True), "truncated_leadin")
+
+    def test_bg_done_report_ok(self):
+        text = "Субагент завершил анализ. Вердикт: ROUTE, 130 предупреждений. Задача ВЫПОЛНЕНО."
+        self.assertIsNone(gate.leadin_reason(text, bg_open=True))
+
+    def test_promise_verbs_in_promise_re(self):
+        for verb in ("Пришлю результат позже.", "Сообщу сразу после теста.", "Вышлю сводку.", "Вернусь с итогом."):
+            self.assertIsNotNone(gate.PROMISE_RE.search(verb), verb)
+
+
+class LoopGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lg-test-")
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", self.tmp])
+
+    def _env(self, **extra):
+        return {"TMPDIR": self.tmp, **extra}
+
+    def test_deny_noop_edit(self):
+        p = run_hook("loop_guard.py", {"session_id": "s1", "tool_name": "Edit",
+                                       "tool_input": {"file_path": "a", "old_string": "x", "new_string": "x"}},
+                     env=self._env())
+        self.assertEqual(p.returncode, 0)
+        out = json.loads(p.stdout)
+        h = out["hookSpecificOutput"]
+        self.assertEqual(h["hookEventName"], "PreToolUse")
+        self.assertEqual(h["permissionDecision"], "deny")
+
+    def test_gate_off_no_deny_and_no_loop_block(self):
+        payload = {"session_id": "s2", "tool_name": "Edit",
+                   "tool_input": {"file_path": "a", "old_string": "x", "new_string": "x"}}
+        p = run_hook("loop_guard.py", payload, env=self._env(HARNESS_GATE="0"))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+        # with HARNESS_GATE unset the same payload is denied -> proves the switch works
+        p2 = run_hook("loop_guard.py", payload, env=self._env())
+        self.assertIn("deny", p2.stdout)
+
+    def test_same_loop_with_env_threshold(self):
+        payload = {"session_id": "s3", "tool_name": "Bash", "tool_input": {"command": "echo 1"}}
+        blocked = None
+        for i in range(1, 4):  # HARNESS_LOOP_SAME_N=3 -> 3rd identical call blocked
+            p = run_hook("loop_guard.py", payload, env=self._env(HARNESS_LOOP_SAME_N="3"))
+            if p.returncode == 2:
+                blocked = i
+                break
+        self.assertEqual(blocked, 3)
+
+    def test_agent_id_isolation(self):
+        payload = {"session_id": "s4", "tool_input": {"command": "echo 1"}, "tool_name": "Bash"}
+        for _ in range(3):
+            run_hook("loop_guard.py", {**payload, "agent_id": "agentA"}, env=self._env(HARNESS_LOOP_SAME_N="3"))
+        p = run_hook("loop_guard.py", {**payload, "agent_id": "agentB"}, env=self._env(HARNESS_LOOP_SAME_N="3"))
+        self.assertEqual(p.returncode, 0)  # agentB has its own history despite the same session_id
+
+
+class PreCompactTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pc-test-")
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", self.tmp])
+
+    def test_plain_stdout_and_no_harness_dir(self):
+        p = run_hook("precompact.py", {"cwd": self.tmp, "hook_event_name": "PreCompact", "trigger": "auto"})
+        self.assertEqual(p.returncode, 0)
+        self.assertLessEqual(len(p.stdout), 4000)
+        self.assertNotIn("hookSpecificOutput", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, ".harness")))  # nothing created in a clean project
+
+    def test_writes_state_when_harness_exists(self):
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("# Task\nStatus: IN PROGRESS\nGoal: test goal\n")
+        p = run_hook("precompact.py", {"cwd": self.tmp, "hook_event_name": "PreCompact", "trigger": "manual"})
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("test goal", p.stdout)
+        state = os.path.join(self.tmp, ".harness", "compact-state.md")
+        self.assertTrue(os.path.isfile(state))
+        self.assertLessEqual(os.path.getsize(state), 4100)
+
+    def test_broken_input_fails_open(self):
+        p = subprocess.run([sys.executable, os.path.join(SCRIPTS, "precompact.py")],
+                           input="not-json", capture_output=True, text=True, cwd=self.tmp)
+        self.assertEqual(p.returncode, 0)
+
+
+class BadCallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bc-test-")
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", self.tmp])
+
+    def _env(self, **extra):
+        return {"TMPDIR": self.tmp, **extra}
+
+    @staticmethod
+    def _batch(session, calls):
+        return {"session_id": session, "hook_event_name": "PostToolBatch", "tool_calls": calls}
+
+    def test_resp_text_shapes(self):
+        self.assertEqual(gate_bad.resp_text("plain"), "plain")
+        self.assertEqual(gate_bad.resp_text([{"type": "text", "text": "a"}, "b"]), "a\nb")
+        self.assertEqual(gate_bad.resp_text({"text": "t"}), "t")
+        self.assertEqual(gate_bad.resp_text({"content": [{"type": "text", "text": "c"}]}), "c")
+        self.assertIn("k", gate_bad.resp_text({"k": 1}))
+
+    def test_reject_only_inside_tool_use_error(self):
+        bad = {"tool_name": "Foo", "tool_response": "<tool_use_error>Error: No such tool available: Foo</tool_use_error>"}
+        self.assertTrue(gate_bad.is_rejected(bad["tool_response"]))
+        # the same words in ordinary Read output (e.g. reading bad_call.py itself) must NOT trigger
+        ok = {"tool_name": "Read", "tool_response": "1\tError: No such tool available: Foo\n2\tInputValidationError"}
+        self.assertFalse(gate_bad.is_rejected(ok["tool_response"]))
+
+    def test_gate_off(self):
+        p = run_hook("bad_call.py", self._batch("g0", [{"tool_name": "X",
+                        "tool_response": "<tool_use_error>InputValidationError</tool_use_error>"}]),
+                     env=self._env(HARNESS_GATE="0"))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+    def test_hint_at_2(self):
+        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
+                                                     "the problem \"old_string not found\"</tool_use_error>"}
+        p1 = run_hook("bad_call.py", self._batch("g1", [bad]), env=self._env())
+        self.assertEqual((p1.returncode, p1.stdout), (0, ""))  # streak 1: silent
+        p2 = run_hook("bad_call.py", self._batch("g1", [bad]), env=self._env())
+        self.assertEqual(p2.returncode, 0)
+        out = json.loads(p2.stdout)
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("file_path", ctx)
+        self.assertIn("Read", ctx)
+        # only native tool names are suggested
+        for name in ("Read", "Edit", "Write", "Bash", "Glob", "Grep"):
+            self.assertIn(name, ctx)
+
+    def test_read_interlude_preserves_streak(self):
+        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
+                                                     "the problem \"old_string not found\"</tool_use_error>"}
+        run_hook("bad_call.py", self._batch("g2", [bad]), env=self._env())          # streak 1
+        run_hook("bad_call.py", self._batch("g2", [{"tool_name": "Read", "tool_response": "1\tx"}]),
+                 env=self._env())                                                    # clean Read: preserve
+        p = run_hook("bad_call.py", self._batch("g2", [bad]), env=self._env())      # streak 2 -> hint
+        self.assertIn("additionalContext", p.stdout)
+
+    def test_bash_interlude_resets_streak(self):
+        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
+                                                     "the problem \"old_string not found\"</tool_use_error>"}
+        run_hook("bad_call.py", self._batch("g3", [bad]), env=self._env())          # streak 1
+        run_hook("bad_call.py", self._batch("g3", [{"tool_name": "Bash", "tool_response": "ok"}]),
+                 env=self._env())                                                    # clean Bash: reset
+        p = run_hook("bad_call.py", self._batch("g3", [bad]), env=self._env())      # streak 1 again: silent
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+
+    def test_stop_at_6(self):
+        bad = {"tool_name": "Edit", "tool_response": "<tool_use_error>InputValidationError: Edit failed due to "
+                                                     "the problem \"old_string not found\"</tool_use_error>"}
+        last = None
+        for _ in range(6):
+            last = run_hook("bad_call.py", self._batch("g4", [bad]), env=self._env())
+        self.assertEqual(last.returncode, 2)
+        self.assertIn("rejected tool batches", last.stderr)
+        # measured 14.12 (probe A): exit 2 on PostToolBatch DOES stop the 2.1.311 loop
+        # (result.terminal_reason=hook_stopped, no next turn) — so exit 2 stays the stop mechanism.
+        # After the stop the state file is cleared: the next batch in the same session starts fresh.
+        nxt = run_hook("bad_call.py", self._batch("g4", [bad]), env=self._env())
+        self.assertEqual(nxt.returncode, 0)  # streak 1, not >= HINT_AT: silent again
+
+
+if __name__ == "__main__":
+    unittest.main()
