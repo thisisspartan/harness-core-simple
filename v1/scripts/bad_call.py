@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PostToolBatch guard: counts consecutive batches that contain rejected tool calls
-(<tool_use_error> only — never a bare phrase in ordinary tool output, so Read-ing this very file
-cannot self-trigger) and nudges the model back to native tools.
+(<tool_use_error>, plus the anchored unwrapped permission-deny line) and nudges the model back
+to native tools — a bare phrase in ordinary tool output never counts, so Read-ing this file is safe.
 - HINT_AT (2): inject additionalContext with native names and corrected schema keys.
 - STOP_AT (6): block the loop before the next model call (stderr becomes the reason).
 Clean batches of only {Read, Glob, Grep} PRESERVE the streak (Edit(bad)->Read->Edit(bad) keeps
@@ -20,10 +20,15 @@ KEEP_SEARCH_TOOLS = {"Read", "Glob", "Grep"}
 TOOL_ERROR_RE = re.compile(r"<tool_use_error>(.*?)</tool_use_error>", re.DOTALL)
 REJECT_RE = re.compile(r"InputValidationError|Error: No such tool(?: available)?|"
                        r"Permission (?:to use .+ has been|for this .+ was) denied")
+# measured 14.12 (probe_final1, 2.1.311): a settings permission deny arrives UNWRAPPED in
+# PostToolBatch tool_response ("Permission to use Bash with command ... has been denied."),
+# with no <tool_use_error> tag — anchored match so numbered Read output cannot match.
+DENY_RE = re.compile(r"^\s*Permission (?:to use .+ has been|for this .+ was) denied")
 
 HINT_MSG = ("Harness hint: подряд идущие вызовы инструментов отклоняются (see <tool_use_error> above). "
             "Используй только объявленные нативные инструменты Read/Edit/Write/Bash/Glob/Grep с точными "
-            "ключами схем: path->file_path, cmd->command, query->pattern; не создавай алиасов-обёрток. "
+            "ключами схем: Read/Edit/Write: file_path; Bash: command; Grep/Glob: pattern; "
+            "не создавай алиасов-обёрток. "
             "Перед Edit перечитай целевой участок через Read(file_path, offset, limit).")
 STOP_MSG = ("Harness guard stopped the loop: %d rejected tool batches in a row (last errors above). "
             "Не повторяй тот же вызов: перечитай контекст (Read), используй уже полученный вывод "
@@ -46,17 +51,19 @@ def resp_text(r):
 
 
 def is_rejected(tool_response):
-    """REJECT_RE only INSIDE <tool_use_error> blocks — bare 'No such tool' in normal file/command
-    output must never count."""
-    for inner in TOOL_ERROR_RE.findall(resp_text(tool_response)):
+    """REJECT_RE inside <tool_use_error> blocks, plus DENY_RE anchored at the very start of the
+    response (the unwrapped permission-deny shape). Bare phrases elsewhere never count."""
+    text = resp_text(tool_response)
+    for inner in TOOL_ERROR_RE.findall(text):
         if REJECT_RE.search(inner):
             return True
-    return False
+    return bool(DENY_RE.match(text))
 
 
-def state_path(session_id):
+def state_path(session_id, agent_id):
     sid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(session_id or "nosess"))
-    return os.path.join(tempfile.gettempdir(), "claude-bad-call", f"{sid}.json")
+    aid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(agent_id or "main"))
+    return os.path.join(tempfile.gettempdir(), "claude-bad-call", f"{sid}__{aid}.json")
 
 
 def load_streak(path):
@@ -91,7 +98,7 @@ def main():
         return
 
     bad = sum(1 for c in calls if isinstance(c, dict) and is_rejected(c.get("tool_response")))
-    path = state_path(d.get("session_id"))
+    path = state_path(d.get("session_id"), d.get("agent_id"))
     streak = load_streak(path)
     if bad:
         streak += 1

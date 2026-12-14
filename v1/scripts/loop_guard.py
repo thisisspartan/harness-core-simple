@@ -5,7 +5,10 @@ import hashlib, json, os, re, sys, tempfile
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 
-SAME_N = max(2, int(os.environ.get("HARNESS_LOOP_SAME_N", "8")))  # default 8; settings example sets 3
+try:  # a non-numeric env must not kill the hook (fail-open to the default)
+    SAME_N = max(2, int(os.environ.get("HARNESS_LOOP_SAME_N", "8")))
+except ValueError:
+    SAME_N = 8  # default 8; settings example sets 3
 PAIR_CYCLES = 3  # A,B,A,B,A,B
 CAP = max(SAME_N, PAIR_CYCLES * 2)  # history must be long enough for the same-loop window
 
@@ -15,7 +18,9 @@ try:
         sys.exit(0)  # baseline measurement: the guard must not intervene
     name = d.get("tool_name") or ""
     inp = d.get("tool_input") or {}
-    if name == "Edit" and isinstance(inp, dict) and inp.get("old_string") == inp.get("new_string"):
+    if (name == "Edit" and isinstance(inp, dict)
+            and isinstance(inp.get("old_string"), str) and isinstance(inp.get("new_string"), str)
+            and inp["old_string"] == inp["new_string"]):
         # a no-op Edit can never change the file: deny it right away, before any history is touched
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",

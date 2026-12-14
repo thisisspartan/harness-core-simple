@@ -2,7 +2,7 @@
 
 # harness-core-simple
 
-Минимальный харнесс для Claude Code: **3 хука, 1 субагент, 2 скилла**. Всё остальное — нативный Claude Code.
+Минимальный харнесс для Claude Code: **5 хуков, 1 субагент, 2 скилла**. Всё остальное — нативный Claude Code.
 Идея харнесса — **focused context**: главный контекст модели должен содержать только цель, решение и доказательства, а не шум, историю и самоповторы.
 
 ## Что такое focused context
@@ -33,12 +33,14 @@ flowchart TD
     P --> HK[hooks/hooks.json]
     HK --> S1[SessionStart → start.py]
     HK --> S2[PreToolUse → loop_guard.py]
-    HK --> S3[Stop → gate.py]
+    HK --> S3[PostToolBatch → bad_call.py]
+    HK --> S4[PreCompact → precompact.py]
+    HK --> S5[Stop → gate.py]
     P --> AG[agents/digest.md]
     P --> SK[skills: harness-init · rethink]
     P --> TP[templates: kernel.md · task.md]
     S1 -- печатает --> TP
-    S3 -- запускает --> V[".harness/verify<br/>(скрипт проекта)"]
+    S5 -- запускает --> V[".harness/verify<br/>(скрипт проекта)"]
 ```
 
 ## Жизненный цикл сессии
@@ -51,6 +53,13 @@ flowchart TD
     D -- "повтор 8x / A-B цикл 3x" --> E[exit 2: вызов заблокирован]
     E --> C
     D -- ок --> C
+    C --> PB{"PostToolBatch<br/>bad_call.py"}
+    PB -- "отказ 2x подряд" --> HINT[hint: нативные инструменты и ключи]
+    HINT --> C
+    PB -- "отказ 6x подряд" --> STOP[exit 2: цикл остановлен]
+    PB -- ок --> C
+    C -. "перед компакцией" .-> PC["PreCompact → precompact.py<br/>брифинг task.md в stdout"]
+    PC -. -> C
     C --> F{"Stop → gate.py<br/>run .harness/verify"}
     F -- "exit 0" --> G[Сессия завершена]
     F -- "fail, блок ≤3" --> C
@@ -58,6 +67,8 @@ flowchart TD
 ```
 
 ## Примитивы под капотом
+
+Правило эволюции: каждый hook обязан иметь измеренную причину существования, минимальный оверхед и тест на отсутствие ложных срабатываний.
 
 ### 1. kernel (`templates/kernel.md`) — контракт поведения
 Инжектится в **каждый** SessionStart (startup, resume, clear, compact, fork) — переживает компакцию контекста. Правила: веди task.md; делегируй шум digest; сверяй покрытие; заканчивай доказательствами, а не мнением. Это единственный постоянный «расход» харнесса на токен — ~10 строк.
@@ -78,10 +89,16 @@ flowchart LR
 ```
 Хеширует `tool_name + payload`, поэтому Read разных диапазонов — не повтор. Только блок (exit 2), ничего не добавляет в контекст. Пороги: SAME_N=8, PAIR_CYCLES=3, пер-сессия и пер-агент.
 
-### 4. gate.py (Stop) — гейт результата
+### 4. bad_call.py (PostToolBatch) — guard неверных вызовов
+Считает подряд идущие батчи с отклонёнными вызовами (`<tool_use_error>`: `No such tool`, `InputValidationError`, отказ permissions — только внутри тега) плюс anchored-строку unwrapped-отказа разрешений (`Permission to use … has been denied.` — так 2.1.311 присылает deny без тега, замерено 14.12); bare-фраза в обычном выводе (например, нумерованный Read-вывод) не считает. Порог `HINT_AT=2` — подсказка с нативными инструментами и точными ключами схем; `STOP_AT=6` — exit 2, терминация цикла (замерено 14.12: `terminal_reason=hook_stopped`). State-файл изолирован по `(session_id, agent_id)` и очищается после стопа. Пауза из чистых `Read/Glob/Grep` стрик сохраняет, любая другая чистая работа — сбрасывает.
+
+### 5. precompact.py (PreCompact) — брифинг перед сжатием
+Перед авто- или ручной компакцией печатает в stdout plain-текст ≤4000 символов (правила саммари + `.harness/task.md` + `git status --short`) — саммаризатор входит в компакцию с актуальным состоянием. На диск не пишет ничего.
+
+### 6. gate.py (Stop) — гейт результата
 На попытке остановить сессию гоняет `.harness/verify` (bash-скрипт, которым владеет проект; exit 0 = пройдено). Провал — блок стопа с фидбеком, максимум 3 блока подряд, потом харнесс сдаётся. Обход: `HARNESS_GATE=0`. Смысл: «focused context» без гейта — просто аккуратность; гейт делает доказательства обязательными.
 
-### 5. digest (субагент) — изолятор шума
+### 7. digest (субагент) — изолятор шума
 Запускается в отдельном контексте: съедает `tail`/`grep`/тест-ран на тысячи строк, возвращает вердикт ≤20 строк + путь к сохранённому файлу. Главный контекст платит только за вердикт.
 
 Замеренные факты о субагентах (Claude Code 2.1.311, payload-захват через logging-прокси, 2026-11-27):
@@ -90,10 +107,10 @@ flowchart LR
 - На одном GPU (локальный сервер типа Strata) субагенты **не параллельны** — очередь плюс конкуренция за conversation-cache сервера: цепочка ходов субагента может вытеснить кэш основной сессии. «Параллельный рой» из kernel уместен только на облачном API.
 - Payload субагента помечен `cc_is_subagent=true`; `effort` наследуется, CLAUDE.md в messages попадает, а outputStyle/kernel в system субагента — нет (у digest свой короткий system из `digest.md`).
 
-### 6. harness-init — бутстрап проекта
+### 8. harness-init — бутстрап проекта
 `/harness-core:harness-init`: находит как проект проверяется → пишет исполняемый `.harness/verify` → task.md из шаблона → gitignore-записи → недеструктивный merge дефолтов в `.claude/settings.local.json`. Повторно — только отчёт различий, существующий verify не трогает.
 
-### 7. rethink — адверсариальный режим по вызову
+### 9. rethink — адверсариальный режим по вызову
 `/harness-core:rethink <идея>`: сверка с файлами (не с памятью) → настоящая цель vs предложенная реализация → критика → альтернативы → вердикт. `disable-model-invocation: true` — модель его не видит вообще (0 токенов до вызова), ничего не редактирует, ≤20 строк.
 
 ## Дефолты из коробки
@@ -118,5 +135,5 @@ claude --plugin-dir /path/to/harness-core-simple/v1
 /harness-core:harness-init
 ```
 
-Требования: git, python3. Проверено на Claude Code 2.1.311: `claude plugin validate`, 39 юнит-тестов, live E2E (`v1/tests/e2e/run.sh`).
+Требования: git, python3. Минимальная совместимая версия Claude Code — **2.1.311**: `hooks.json` использует `PostToolBatch`/`PreCompact`, и на 2.1.88 весь файл хуков не проходит регистрацию (`Registered 0 hooks` — плагин грузится, но guard'ы мертвы). Проверено на 2.1.311: `claude plugin validate`, юнит-тесты (`python3 -m unittest discover -s v1/tests`), live E2E (`v1/tests/e2e/run.sh`).
 Kill switch гейта: `HARNESS_GATE=0`. Тесты: `python3 -m unittest discover -s v1/tests`.

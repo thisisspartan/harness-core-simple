@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PreCompact hook: prints a plain-text briefing (<=4000 chars, no hookSpecificOutput) so the summarizer
-keeps the harness state; mirrors it to .harness/compact-state.md ONLY when .harness/ already exists
-(never creates folders/files in a clean project). Always exit 0 (fail open)."""
+keeps the harness state. stdout only — nothing is written to disk (start.py reads task.md directly).
+Always exit 0 (fail open)."""
 import json
 import os
 import subprocess
@@ -35,22 +35,14 @@ def main():
         except OSError:
             pass
     try:
-        p = subprocess.run(["git", "-C", root, "diff", "--name-only"],
+        # plain --short: untracked dirs stay collapsed (dir/ not a per-file flood) — the brief must not balloon
+        p = subprocess.run(["git", "-C", root, "status", "--short"],
                            capture_output=True, text=True, timeout=5)
         if p.returncode == 0 and p.stdout.strip():
-            parts.append("--- git diff --name-only ---\n" + p.stdout.strip()[:800])
+            parts.append("--- git status --short ---\n" + p.stdout.strip()[:800])
     except Exception:
         pass
-    out = "\n\n".join(parts)[:OUT_CAP]
-    print(out)
-
-    harness_dir = os.path.join(root, ".harness")
-    if os.path.isdir(harness_dir):  # only mirror where the harness layout already lives
-        try:
-            with open(os.path.join(harness_dir, "compact-state.md"), "w", encoding="utf-8") as f:
-                f.write(out + "\n")
-        except OSError:
-            pass
+    print("\n\n".join(parts)[:OUT_CAP])
 
 
 if __name__ == "__main__":
