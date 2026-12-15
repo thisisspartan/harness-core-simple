@@ -226,7 +226,7 @@ class ReadOnlyCliTests(SyntheticBase):
         p = self.run_cli("--project", root, "--transcript", path)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("observer: verify=OFF", p.stdout)
-        self.assertIn("guard=ON (logging enabled, never fired)", p.stdout)
+        self.assertIn("guard=ON (logging enabled, no guard.jsonl yet)", p.stdout)
         self.assertIn("tool_calls=1", p.stdout)
         self.assertIn("duplicate_reads=0 of 1 Read calls", p.stdout)
         self.assertEqual(sorted(os.listdir(state)), before)      # nothing written
@@ -299,8 +299,9 @@ class BreakdownTests(SyntheticBase):
 
     def test_breakdown_is_off_by_default(self):
         m = metrics.transcript_metrics(self.fixture())
-        for key in ("errors_by_tool", "error_reasons", "bytes_by_tool", "results_over_4096", "fattest_results"):
+        for key in ("errors_by_tool", "error_reasons", "bytes_by_tool", "fattest_results"):
             self.assertNotIn(key, m)
+        self.assertEqual(m["results_over_4096"]["total"], 1)  # the fat count is part of the base report
 
     def test_cli_breakdown_prints_and_stays_read_only(self):
         path = self.fixture()
@@ -314,7 +315,69 @@ class BreakdownTests(SyntheticBase):
         j = self.run_cli("--project", os.path.dirname(ROOT), "--transcript", path, "--breakdown", "--json")
         self.assertEqual(json.loads(j.stdout)["transcript"]["results_over_4096"]["total"], 1)
         plain = self.run_cli("--project", os.path.dirname(ROOT), "--transcript", path)
-        self.assertNotIn("breakdown", plain.stdout)
+        self.assertNotIn("-- breakdown", plain.stdout)
+        self.assertIn("tool_results over 4096 B=1", plain.stdout)  # fat count lives in the base report too
+
+
+class FatAndAttributionTests(SyntheticBase):
+    """FAT_KEEP is a real cap (10 largest, not 3, not all), a guard without guard.jsonl is attributed
+    by its transcript marker, and an OFF/never-ran oracle is separated from blocks=0."""
+
+    def test_fattest_keeps_exactly_ten_largest(self):
+        sizes = [4100 + 10 * i for i in range(12)]          # 12 results, all over FAT_BYTES
+        recs = [r for i, s in enumerate(sizes)
+                for r in pair("2026-12-15T10:00:%02d.000Z" % i, "Bash", {"command": "cmd%d" % i}, "z" * s)]
+        m = metrics.transcript_metrics(self.transcript(recs), breakdown=True)
+        self.assertEqual(m["results_over_4096"]["total"], 12)
+        self.assertEqual(len(m["fattest_results"]), 10)
+        self.assertEqual([r["bytes"] for r in m["fattest_results"]], sorted(sizes, reverse=True)[:10])
+
+    def test_guard_stderr_counted_from_transcript_marker(self):
+        path = self.transcript(
+            pair("2026-12-15T10:00:01.000Z", "Bash", {"command": "ls"},
+                 "Loop guard blocked Bash (same call 3 in a row, block 1/3)") +
+            pair("2026-12-15T10:00:02.000Z", "Bash", {"command": "ls -l"}, "ok"))
+        self.assertEqual(metrics.transcript_metrics(path)["guard_stderr"], 1)
+
+    def test_guard_template_mentions_are_not_counts(self):
+        # a Read of loop_guard.py quotes "Loop guard blocked {name} (...)": a placeholder is not a firing
+        path = self.transcript(
+            pair("2026-12-15T10:00:01.000Z", "Read", {"file_path": "/p/loop_guard.py"},
+                 'msg = f"Loop guard blocked {name} ({kind} in a row). Stop repeating"') +
+            pair("2026-12-15T10:00:02.000Z", "Read", {"file_path": "/p/notes.md"},
+                 "docs mention the deny header: Loop guard blocked <tool> (...)"))
+        self.assertEqual(metrics.transcript_metrics(path)["guard_stderr"], 0)
+
+    def test_guard_echoed_api_blob_counts_once(self):
+        # api-request-blob records replay the history: the same tool_use_id must not double-count
+        pair_ = pair("2026-12-15T10:00:01.000Z", "Bash", {"command": "ls"},
+                     "Loop guard blocked Bash (same call 3 in a row, block 1/3)")
+        echo = rec("2026-12-15T10:00:01.500Z", type="api-request-blob", message={"role": "user",
+                   "content": [{"type": "tool_result", "tool_use_id": "t2026-12-15T10:00:01.000Z",
+                                "content": "Loop guard blocked Bash (same call 3 in a row, block 1/3)"}]})
+        path = self.transcript(pair_ + [echo])
+        self.assertEqual(metrics.transcript_metrics(path)["guard_stderr"], 1)
+
+    def test_guard_without_log_is_not_claimed_never_fired(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, ".harness", "state"))
+            path = self.transcript(
+                pair("2026-12-15T10:00:01.000Z", "Bash", {"command": "ls"},
+                     "Loop guard blocked Bash (same call 3 in a row, block 1/3)"))
+            p = self.run_cli("--project", root, "--transcript", path)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertNotIn("never fired", p.stdout)
+            self.assertIn("no guard.jsonl yet", p.stdout)
+            self.assertIn("blocks visible in transcript stderr=1", p.stdout)
+
+    def test_oracle_off_is_not_reported_as_clean(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, ".harness", "state"))  # .harness exists, verify/gate do not
+            p = self.run_cli("--project", root)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("oracle: OFF/never ran", p.stdout)
+            self.assertIn("ABSENCE of a gate", p.stdout)
+            self.assertIn("gate_records=0", p.stdout)
 
 
 if __name__ == "__main__":

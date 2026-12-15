@@ -1,9 +1,11 @@
 import json, os, shutil, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "gate.py")
 START = os.path.join(ROOT, "scripts", "start.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import gate  # noqa: E402
 from gate import MAX_BLOCKS  # noqa: E402  the tests must use the gate's own cap
 
 
@@ -318,6 +320,76 @@ class GateTests(Base):
         self.assertIn("s59", saved["fails"])
         self.assertNotIn("s0", saved["fails"])
 
+    def test_state_under_the_limit_is_never_trimmed(self):
+        """The trim fires at 50, not at 5: 12 recorded sessions must survive save_state intact."""
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import lib
+        st = {"base": {"s%d" % i: "tree%d" % i for i in range(12)}, "fails": {"s%d" % i: 1 for i in range(12)}}
+        lib.save_state(self.root, st)
+        with open(os.path.join(self.root, ".harness/state/gate.json")) as f:
+            saved = json.load(f)
+        self.assertEqual(len(saved["base"]), 12)
+        self.assertEqual(len(saved["fails"]), 12)
+        self.assertIn("s0", saved["fails"])
+
+
+class GateTranscriptWindowTests(Base):
+    """last_assistant_text reads a bounded tail window (128 KiB default) and only widens when the
+    last turn group is cut by the window edge — a normal transcript costs ONE bounded read."""
+
+    def _spy(self, sink):
+        real_open = open
+
+        class CountingFile:
+            def __init__(self, path, mode="rb"):
+                self._f = real_open(path, mode)
+
+            def seek(self, off):
+                return self._f.seek(off)
+
+            def read(self, *a):
+                d = self._f.read(*a)
+                sink.append(len(d))
+                return d
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return self._f.__exit__(*a)
+
+        return CountingFile
+
+    def test_last_turn_fits_in_one_bounded_read(self):
+        group = [json.dumps({"type": "assistant", "message": {"id": "m9", "role": "assistant",
+                         "content": [{"type": "text", "text": "Итог прогона %d." % i}]}}) for i in (0, 1)]
+        after = [json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result",
+                  "tool_use_id": "t", "content": "x" * 480}]}}) for _ in range(80)]           # ~50 KB tail noise
+        before = [json.dumps({"type": "user", "message": {"role": "user", "content": "w" * 480}}) for _ in range(320)]
+        p = self.write("t.jsonl", "\n".join(before + group + after) + "\n")
+        sink = []
+        with mock.patch.object(gate, "open", self._spy(sink)):
+            txt = gate.last_assistant_text(p)
+        self.assertIsNotNone(txt)
+        self.assertIn("Итог прогона 1.", txt)
+        self.assertLessEqual(sum(sink), gate.TAIL_BYTES)  # the turn is inside the tail: no climbing to whole-file
+
+    def test_group_cut_by_window_edge_widens_instead_of_truncating(self):
+        line1 = json.dumps({"type": "assistant", "message": {"id": "m9", "role": "assistant",
+                          "content": [{"type": "text", "text": "START_MARK " + "H " * 65500}]}})
+        line2 = json.dumps({"type": "assistant", "message": {"id": "m9", "role": "assistant",
+                          "content": [{"type": "text", "text": "ГОТОВО"}]}})
+        filler = "not json at all\n" * 40
+        p = self.write("t.jsonl", filler + line1 + "\n" + line2 + "\n")
+        self.assertGreater(os.path.getsize(p), gate.TAIL_BYTES)
+        txt = gate.last_assistant_text(p)  # group starts at the window edge: it must widen, not take line2 only
+        self.assertIsNotNone(txt)
+        self.assertIn("START_MARK", txt)
+        self.assertIn("ГОТОВО", txt)
+
+    def test_tail_window_is_at_least_128kib(self):
+        self.assertGreaterEqual(gate.TAIL_BYTES, 1 << 17)
+
 
 class StartTests(Base):
     def test_prints_kernel_task_and_state(self):
@@ -364,6 +436,14 @@ class StartTests(Base):
             self.assertIn("branch=", out)
             self.assertNotIn("branch=no-git", out)
 
+
+    def test_dirty_files_excludes_harness_dir(self):
+        """.harness/ churn (task.md, state/) is our own bookkeeping: dirty_files must count 0 while
+        a real source edit counts 1."""
+        self.write(".harness/task.md", "# Task\nGoal: X\nStatus: В РАБОТЕ\n")
+        self.assertIn("dirty_files=0", self.start())
+        self.write("a.txt", "2")
+        self.assertIn("dirty_files=1", self.start(sess="s2"))
 
     def test_state_prints_plugin_root_and_loop_same_n(self):
         out = self.start()
@@ -696,6 +776,18 @@ class DetectorTaskTests(DetectorTests):
     def test_hash_status_section_done_passes(self):
         self.write(".harness/task.md", "# Task\nGoal: X\n## Status\n- Phase: DONE\n")
         self.assertIsNone(self.gate_t())
+
+    def test_hash_status_section_without_label_blocks(self):
+        """No `Status:`/`Phase:` line: the `#{1,4} Status` fallback must still read the first
+        non-empty line under the header (`- В РАБОТЕ` -> block)."""
+        self.write(".harness/task.md", "# Task\nGoal: X\n## Status\n- В РАБОТЕ\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_hash_status_section_h4_active_blocks(self):
+        self.write(".harness/task.md", "# Task\nGoal: X\n#### status\nВ РАБОТЕ\n")
+        self.assertIn("task_incomplete", self.gate_t()["reason"])
 
     def test_template_fresh_clean_tree_passes(self):
         tpl = open(os.path.join(ROOT, "templates", "task.md"), encoding="utf-8").read()
