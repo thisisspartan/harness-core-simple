@@ -2,8 +2,9 @@
 """Stop hook with three guards, sharing one per-session block counter (max MAX_BLOCKS in a row):
 1. truncated_leadin / empty_turn: the driver model ended a turn with a lead-in ("сейчас проверю:", "вот что…:")
    or with no visible text at all — read the last assistant turn from transcript_path (text blocks only).
-2. task_incomplete: .harness/task.md says the task is still in progress (explicit active status, or a dirty
-   tree with unchecked acceptance boxes). Done / waiting-for-operator statuses always pass.
+2. task_incomplete: .harness/task.md says the task is still in progress (explicit active status, or unchecked
+   `- [ ]` boxes when the Status is not done/waiting/"not started"; the git tree is NOT inspected).
+   Done / waiting-for-operator statuses always pass.
 3. .harness/verify: unchanged legacy gate — runs on an unverified tree, blocks while it fails.
 Detectors run ALWAYS (even on a clean/verified tree, even with no verify script or no git). Every read that
 fails (no transcript, broken JSON) fails OPEN: a broken gate must never break the session."""
@@ -51,6 +52,7 @@ ACTIVE_RE = re.compile(r"(В РАБОТЕ|В ПРОЦЕССЕ|IN PROGRESS|НЕ �
 WAIT_RE = re.compile(r"(ОЖИДАН|WAITING|BLOCKED|ОПЕРАТОР)", re.IGNORECASE)
 STATUS_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:Status|Phase):\s*(.*)$")
 BOX_RE = re.compile(r"(?m)^\s*[-*] \[ \]")
+NOT_STARTED_RE = re.compile(r"\bnot started\b", re.IGNORECASE)
 
 # Layout-leak detector: raw tool markup that leaked into the visible reply (a driver model emitting
 # pseudo-tool text instead of a real tool_use). Patterns are inline-structure-based on purpose:
@@ -206,8 +208,8 @@ def task_reason(root):
             if NEG_RE.search(status[max(0, m.start() - 6):m.start()]):
                 return "task_incomplete"
             return None
-    if "not started" in txt.lower():
-        return None
+    if status and NOT_STARTED_RE.search(status):  # the parsed Status only: the template's `# legend:` line
+        return None                                # also contains "not started" and must not mask open boxes
     if BOX_RE.search(txt):
         return "task_incomplete"
     return None
@@ -288,6 +290,7 @@ def clear_fails(root, st, sess):
 def bump_fails(root, sess, st, extra_log):
     """Shared per-session block counter. -> attempt number, or None if the cap is reached (gave up, state saved)."""
     fails = st.setdefault("fails", {})
+    res = extra_log.pop("res", "FAIL")  # a log label, not a field: keep it out of the GAVE_UP record too
     n = fails.get(sess, 0) + 1
     if n > MAX_BLOCKS:
         fails.pop(sess, None)
@@ -296,7 +299,7 @@ def bump_fails(root, sess, st, extra_log):
         save_state(root, st)
         return None
     fails[sess] = n
-    log(root, dict(session=sess, result=extra_log.pop("res", "FAIL"), attempt=n, **extra_log))
+    log(root, dict(session=sess, result=res, attempt=n, **extra_log))
     save_state(root, st)
     return n
 
@@ -337,7 +340,8 @@ def main():
         log_gate_error(root, sess, e)
     log_payload(root, payload, src, txt, "detector:%s" % ";".join(reasons) if reasons else None)
     if reasons:
-        n = bump_fails(root, sess, st, {"kind": "detector", "reasons": reasons, "res": "BLOCK"})
+        n = bump_fails(root, sess, st, {"kind": "detector", "reasons": reasons, "res": "BLOCK",
+                                        "verify_exists": os.path.isfile(os.path.join(root, ".harness", "verify"))})
         if n is not None:
             msgs = {"truncated_leadin": LEADIN_MSG, "empty_turn": EMPTY_MSG, "task_incomplete": TASK_MSG,
                     "layout_leak": LEAK_MSG}
@@ -346,6 +350,7 @@ def main():
             return
         print(json.dumps({"systemMessage": "harness gate gave up: %s after %d blocks"
                           % ("; ".join(reasons), MAX_BLOCKS)}))
+        return  # one stop = one JSON object on stdout; verify is not run after a detector gave up
 
     # --- guard 3: legacy verify gate (unchanged) ---
     verify = os.path.join(root, ".harness", "verify")

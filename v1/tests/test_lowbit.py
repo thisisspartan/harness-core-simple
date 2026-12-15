@@ -139,6 +139,32 @@ class NoopEditLoopTest(unittest.TestCase):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("no-op Edit", out["stopReason"])
 
+    def test_noop_edits_alternating_between_files_stop_on_third(self):
+        """A,B,A no-op Edits on different files are one loop (the key must not depend on the file)."""
+        def noop_on(path):
+            return {"session_id": "noop", "tool_name": "Edit",
+                    "tool_input": {"file_path": path, "old_string": "x", "new_string": "x"}}
+        outs = [json.loads(run_hook("loop_guard.py", noop_on(f), env={"TMPDIR": self.tmp}).stdout)
+                for f in ("a.py", "b.py", "a.py")]
+        self.assertNotIn("continue", outs[0])
+        self.assertNotIn("continue", outs[1])
+        self.assertIs(outs[2]["continue"], False)
+
+    def test_interleaved_loop_and_noop_blocks_share_one_counter(self):
+        """Alternating a cycle/identical-call loop with no-op Edits must still reach STOP (one counter)."""
+        env = {"TMPDIR": self.tmp, "HARNESS_LOOP_SAME_N": "3"}
+        seq = [bash("echo a", "il") for _ in range(3)]
+        for _ in range(6):
+            seq += [self.noop("il"), bash("echo a", "il")]
+        stopped = None
+        for i, p in enumerate(seq):
+            r = run_hook("loop_guard.py", p, env=env)
+            if r.stdout.strip() and json.loads(r.stdout).get("continue") is False:
+                stopped = i
+                break
+        self.assertIsNotNone(stopped, "no STOP in %d interleaved calls" % len(seq))
+        self.assertLessEqual(stopped, 6)
+
     def test_other_call_resets_noop_count(self):
         run_hook("loop_guard.py", self.noop(), env={"TMPDIR": self.tmp})
         run_hook("loop_guard.py", self.noop(), env={"TMPDIR": self.tmp})

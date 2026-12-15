@@ -210,6 +210,26 @@ class PreCompactTest(unittest.TestCase):
         self.assertIn("--- git status --short ---", p.stdout)
         self.assertLessEqual(len(p.stdout), 4000)
         self.assertEqual(os.listdir(os.path.join(self.tmp, ".harness")), ["task.md"])  # stdout only, nothing written
+    def test_project_dir_env_beats_cwd(self):
+        sub = os.path.join(self.tmp, "sub")
+        os.makedirs(sub)
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("# Task\nGoal: from project root\n")
+        p = run_hook("precompact.py", {"cwd": sub}, env={"CLAUDE_PROJECT_DIR": self.tmp})
+        self.assertIn("from project root", p.stdout)
+
+    def test_truncated_task_is_marked(self):
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("T" * 3000)
+        p = run_hook("precompact.py", {"cwd": self.tmp})
+        self.assertIn("[truncated: 500 chars omitted", p.stdout)
+        short = os.path.join(self.tmp, ".harness", "task.md")
+        with open(short, "w", encoding="utf-8") as f:
+            f.write("short\n")
+        self.assertNotIn("truncated", run_hook("precompact.py", {"cwd": self.tmp}).stdout)
+
 
     def test_broken_input_fails_open(self):
         p = subprocess.run([sys.executable, os.path.join(SCRIPTS, "precompact.py")],

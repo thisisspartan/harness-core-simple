@@ -13,6 +13,14 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 OUT_CAP = 4000
+TASK_CAP = 2500
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from lib import project_root
+except Exception:  # noqa: BLE001 - fail open: fall back to the old rule
+    def project_root(payload):
+        return payload.get("cwd") or os.getcwd()
 
 
 def main():
@@ -22,7 +30,7 @@ def main():
             d = {}
     except Exception:
         d = {}
-    root = d.get("cwd") or os.getcwd()
+    root = project_root(d)
 
     parts = ["PreCompact briefing (harness): сохрани в саммари — цель задачи, статус, "
              "последние доказанные факты (выводы команд), следующие шаги. Не выдумывай детали, "
@@ -31,7 +39,9 @@ def main():
     if os.path.isfile(task):
         try:
             txt = open(task, encoding="utf-8", errors="replace").read()
-            parts.append("--- .harness/task.md ---\n" + txt[:2500])
+            cut = len(txt) - TASK_CAP
+            parts.append("--- .harness/task.md ---\n" + txt[:TASK_CAP]
+                         + ("\n[truncated: %d chars omitted; Read .harness/task.md]" % cut if cut > 0 else ""))
         except OSError:
             pass
     try:
