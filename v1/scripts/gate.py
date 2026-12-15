@@ -288,13 +288,17 @@ def clear_fails(root, st, sess):
 
 
 def bump_fails(root, sess, st, extra_log):
-    """Shared per-session block counter. -> attempt number, or None if the cap is reached (gave up, state saved)."""
+    """Shared per-session block counter. -> attempt number, or None if the cap is reached (gave up, state saved).
+    The `base` tree is recorded only for a verify give-up: it means 'this tree was checked and we stopped
+    nagging about it'. A detector give-up must NOT write it — that would mark an unverified tree as settled
+    and silently switch the verify gate off for the rest of the session."""
     fails = st.setdefault("fails", {})
     res = extra_log.pop("res", "FAIL")  # a log label, not a field: keep it out of the GAVE_UP record too
     n = fails.get(sess, 0) + 1
     if n > MAX_BLOCKS:
         fails.pop(sess, None)
-        st.setdefault("base", {})[sess] = tree_id(root) or "nogit"
+        if extra_log.get("kind") == "verify":
+            st.setdefault("base", {})[sess] = tree_id(root) or "nogit"
         log(root, dict(session=sess, result="GAVE_UP", attempt=n, **extra_log))
         save_state(root, st)
         return None

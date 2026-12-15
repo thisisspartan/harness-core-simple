@@ -3,6 +3,8 @@ import json, os, shutil, subprocess, sys, tempfile, time, unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "gate.py")
 START = os.path.join(ROOT, "scripts", "start.py")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from gate import MAX_BLOCKS  # noqa: E402  the tests must use the gate's own cap
 
 
 def sh(cwd, *cmd):
@@ -447,6 +449,43 @@ class GaveUpSingleJsonTests(Base):
         self.assertEqual(rec["result"], "GAVE_UP")
         self.assertNotIn("res", rec)
         self.assertIs(rec["verify_exists"], True)  # a verify script exists; a detector GAVE_UP never runs it
+
+    def state(self):
+        with open(os.path.join(self.root, ".harness", "state", "gate.json")) as f:
+            return json.load(f)
+
+    def test_detector_gave_up_leaves_base_untouched(self):
+        """A detector give-up must not record the `base` tree: guard 3 skips verify when tree == base[sess],
+        so writing it there would mark an unchecked tree as settled for the rest of the session."""
+        self.verify("exit 1")
+        self.start()                     # SessionStart records base[s1] = the tree at startup
+        startup_tree = self.base()
+        self.write("a.txt", "dirty")     # a new tree; verify has never run on it
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump({"base": {"s1": startup_tree}, "fails": {"s1": MAX_BLOCKS}}, f)
+        out = self.call(GATE, {"session_id": "s1", "last_assistant_message": "Сейчас проверю:"})
+        self.assertIn("gave up", json.loads(out)["systemMessage"])
+        self.assertEqual(self.base(), startup_tree)
+        # the next clean stop must still run verify on that unverified tree
+        r = json.loads(self.call(GATE, {"session_id": "s1"}))
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("exited 1", r["reason"])
+        self.assertIn("attempt 1/%d" % MAX_BLOCKS, r["reason"])
+
+    def test_verify_gave_up_records_base(self):
+        """The give-up that DOES record base: after 3 failing verify runs the same tree is not re-run."""
+        self.verify("exit 1")
+        self.start()
+        self.write("a.txt", "dirty")
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump({"fails": {"s1": MAX_BLOCKS}}, f)
+        out = self.call(GATE, {"session_id": "s1"})
+        self.assertIn("gave up", json.loads(out)["systemMessage"])
+        given_up_tree = self.base()
+        self.assertNotEqual(given_up_tree, "nogit")
+        runs = self.runs()
+        self.assertEqual(self.call(GATE, {"session_id": "s1"}).strip(), "")  # same tree: verify skipped
+        self.assertEqual(self.runs(), runs)  # verify was not run again
 
 
 class DetectorTests(Base):
