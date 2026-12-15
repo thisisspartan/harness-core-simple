@@ -236,6 +236,22 @@ class PreCompactTest(unittest.TestCase):
                            input="not-json", capture_output=True, text=True, cwd=self.tmp)
         self.assertEqual(p.returncode, 0)
 
+    def test_final_out_cap_trims_even_a_huge_task(self):
+        """main() must clamp to OUT_CAP even when TASK_CAP is raised (the final print(text[:OUT_CAP])
+        is the last line of defense, not the per-part caps)."""
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("Q" * 5000)
+        wrap = os.path.join(self.tmp, "cap_wrap.py")
+        with open(wrap, "w", encoding="utf-8") as f:
+            f.write("import sys\nsys.path.insert(0, %r)\nimport precompact\n"
+                    "precompact.TASK_CAP = 10 ** 6\nprecompact.main()\n" % SCRIPTS)
+        p = subprocess.run([sys.executable, wrap], input=json.dumps({"cwd": self.tmp}),
+                           capture_output=True, text=True, env=clean_env())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Q" * 100, p.stdout)          # the task really was included uncut internally
+        self.assertLessEqual(len(p.stdout.rstrip("\n")), 4000)
+
 
 def tu(name, path):
     return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
@@ -363,6 +379,24 @@ class PreCompactRecentTest(unittest.TestCase):
         p = self.brief(broken)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("PreCompact briefing", p.stdout)
+
+    def test_inspect_tools_are_exactly_read_edit_write(self):
+        import precompact
+        self.assertEqual(set(precompact.INSPECT_TOOLS), {"Read", "Edit", "Write"})
+
+    def test_bash_never_enters_recent(self):
+        # even a Bash tool_use that happens to carry file_path (or a command mentioning a path)
+        # must not reach the block: the block is what the model already opened with file tools
+        path = self.transcript([
+            tu("Bash", "/p/leak.py"),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Bash",
+                 "input": {"command": "cat /p/leak2.py"}, "id": "b2"}]}}),
+            tu("Read", "/p/keep.py"),
+        ])
+        out = self.brief(path).stdout
+        self.assertIn("Read /p/keep.py", out)
+        self.assertNotIn("leak", out)
 
 
 class HarnessInitSkillContractTest(unittest.TestCase):

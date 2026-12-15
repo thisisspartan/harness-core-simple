@@ -25,6 +25,9 @@ import sys
 READ_TOOLS = ("Read",)
 ORIENT_TOOLS = ("Read", "Bash", "Glob", "Grep")
 CANT_OPEN = "can't open file"
+# a real deny names the tool concretely ("... blocked Bash (3 identical calls...)"); source/discussion
+# mentions carry "{name}"/"%s" placeholders and must not inflate the count (measured 16.12 on infer-mon)
+GUARD_RE = re.compile(r"Loop guard (?:blocked|stopped) [A-Za-z_][A-Za-z0-9_]* \(")
 WINDOW_SECS = 900  # 15 minutes after a compaction: the re-orientation window
 FAT_BYTES = 4096    # a tool_result bigger than this is what a compact has to throw away
 FAT_KEEP = 10       # only the fattest results are kept in memory, not every one
@@ -149,6 +152,8 @@ def transcript_metrics(path, breakdown=False):
     fat = []              # heap: the FAT_KEEP fattest results seen so far
     err_by_tool = collections.Counter()
     err_reasons = collections.Counter()
+    guard_blocked = 0       # tool_results whose text is a loop_guard deny (stderr marker, no guard.jsonl needed)
+    guard_ids = set()       # api-request-blob records echo the same deny back: count each tool_use_id once
     for r in iter_jsonl(path):
         records += 1
         if r is None:
@@ -172,8 +177,7 @@ def transcript_metrics(path, breakdown=False):
                 tools[name] += 1
                 if dt:
                     tool_ts.append((dt, name))
-                if breakdown:
-                    calls[b.get("id")] = (name, tool_label(b.get("input")))
+                calls[b.get("id")] = (name, tool_label(b.get("input")))
                 if name in READ_TOOLS:
                     read_keys[json.dumps(b.get("input"), sort_keys=True, ensure_ascii=False)] += 1
             elif b.get("type") == "tool_result":
@@ -185,14 +189,20 @@ def transcript_metrics(path, breakdown=False):
                     errors += 1
                 if CANT_OPEN in text:
                     cant_open += 1
-                if breakdown:
-                    name, label = calls.get(b.get("tool_use_id"), ("?", ""))
-                    bytes_by_tool[name] += size
-                    if size > FAT_BYTES:
-                        big_results[name] += 1
+                if GUARD_RE.search(text):
+                    gid = b.get("tool_use_id")
+                    if gid is None or gid not in guard_ids:
+                        guard_ids.add(gid)
+                        guard_blocked += 1
+                name, label = calls.get(b.get("tool_use_id"), ("?", ""))
+                if size > FAT_BYTES:
+                    big_results[name] += 1
+                    if breakdown:
                         heapq.heappush(fat, (size, name, label))
                         if len(fat) > FAT_KEEP:
                             heapq.heappop(fat)
+                if breakdown:
+                    bytes_by_tool[name] += size
                     if b.get("is_error"):
                         err_by_tool[name] += 1
                         err_reasons[(name, error_class(text))] += 1
@@ -212,6 +222,9 @@ def transcript_metrics(path, breakdown=False):
         "unique_read_targets": len(read_keys),
         "read_calls": sum(read_keys.values()),
         "compactions": len(compacts),
+        "guard_stderr": guard_blocked,
+        "results_over_4096": {"total": sum(big_results.values()),
+                              "by_tool": dict(big_results.most_common())},
     })
     marks = sorted(compacts)
     window = datetime.timedelta(seconds=WINDOW_SECS)
@@ -234,8 +247,6 @@ def transcript_metrics(path, breakdown=False):
         m["error_reasons"] = [{"tool": t, "reason": r, "n": n}
                               for (t, r), n in err_reasons.most_common(5)]
         m["bytes_by_tool"] = {k: v for k, v in bytes_by_tool.most_common()}
-        m["results_over_4096"] = {"total": sum(big_results.values()),
-                                  "by_tool": dict(big_results.most_common())}
         m["fattest_results"] = [{"bytes": s, "tool": t, "label": lb} for s, t, lb in sorted(fat, reverse=True)]
     return m
 
@@ -255,7 +266,9 @@ def project_metrics(root):
     if os.path.isfile(guard_log):
         m["guard"] = "ON"
     elif os.path.isdir(os.path.join(root, ".harness")):
-        m["guard"] = "ON (logging enabled, never fired)"
+        # No guard.jsonl only proves the guard logged nothing; whether it blocked anything is visible
+        # in the transcript (report() adds guard_stderr there). "never fired" would be an overclaim.
+        m["guard"] = "ON (logging enabled, no guard.jsonl yet)"
     else:
         m["guard"] = "OFF (no .harness/ dir: loop_guard logs nowhere)"
 
@@ -326,12 +339,15 @@ def breakdown_lines(tm):
 
 def report(root, transcript, breakdown=False):
     pm = project_metrics(root)
+    tm = transcript_metrics(transcript, breakdown=breakdown) if transcript else None
+    guard = pm["guard"]
+    if tm is not None and tm["guard_stderr"] and guard.startswith("ON (logging enabled"):
+        guard += "; blocks visible in transcript stderr=%d" % tm["guard_stderr"]
     lines = ["# harness metrics: %s" % root,
              "observer: verify=%s guard=%s   (OFF = no measurement happened here, not: nothing went wrong)"
-             % (pm["verify"], pm["guard"]),
+             % (pm["verify"], guard),
              "  verify: %s" % pm["verify_note"]]
-    if transcript:
-        tm = transcript_metrics(transcript, breakdown=breakdown)
+    if tm is not None:
         lines += [
             "transcript: %s  records=%d parse_errors=%d" % (tm["transcript"], tm["records"], tm["parse_errors"]),
             "tool_calls=%d  tool_result_count=%d  tool_result_bytes=%d" % (
@@ -344,6 +360,10 @@ def report(root, transcript, breakdown=False):
                 tm["compactions"], tm["post_compact_15m_share"], tm["post_compact_15m_calls"],
                 tm["calls_after_first_compaction"]),
             "calls_per_life_between_compacts=%s" % tm["calls_per_life_between_compacts"],
+            "tool_results over %d B=%d%s" % (
+                FAT_BYTES, tm["results_over_4096"]["total"],
+                "  by_tool: %s" % ", ".join("%s=%d" % kv for kv in tm["results_over_4096"]["by_tool"].items())
+                if breakdown else "  (--breakdown adds the by-tool split and the fattest list)"),
         ]
         if breakdown:
             lines.append("-- breakdown (errors / bytes) --")
@@ -353,6 +373,13 @@ def report(root, transcript, breakdown=False):
     lines += [
         "gate_records=%d  results=%s" % (pm["gate_records"], pm["gate_results"]),
         "blocks=%d  gave_up=%d  kind_results=%s" % (pm["blocks"], pm["gave_up"], pm["gate_kind_results"]),
+    ]
+    if pm["verify"] == "OFF" or pm["gate_records"] == 0:
+        # An absent/never-run oracle and a clean oracle both print blocks=0: the report must not let
+        # the reader confuse them.
+        lines.append("oracle: OFF/never ran (verify=%s gate_records=%d) — blocks=0 here is the ABSENCE of a gate, "
+                     "not a measured clean run" % (pm["verify"], pm["gate_records"]))
+    lines += [
         "verify_fail_records=%d of %d stops logged in stop_payload" % (
             pm["verify_fail_records"], pm["stop_payload_records"]),
         "stop_payload_records=%d  decisions=%s" % (pm["stop_payload_records"], pm["stop_decisions"]),
