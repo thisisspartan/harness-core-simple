@@ -62,12 +62,14 @@ def load_history():
 
 
 def bump_blocks(key):
-    """Consecutive blocks of the same loop (one counter per agent); a different key restarts at 1."""
+    """Consecutive blocked calls of this agent, whatever the kind of loop (cycle, identical calls, no-op Edit):
+    one counter per agent. Only an allowed call resets it (see the os.remove at the bottom). `key` is stored
+    for diagnostics only — keying the counter let a model alternate two loop kinds and never reach STOP_BLOCKS."""
     prev = 0
     try:
         with open(blocks_path, encoding="utf-8") as f:
             old = json.load(f)
-        if isinstance(old, dict) and old.get("key") == key:
+        if isinstance(old, dict):
             prev = int(old.get("count", 0))
     except (OSError, ValueError):
         pass
@@ -113,7 +115,7 @@ if (name == "Edit" and isinstance(inp, dict)
         and inp["old_string"] == inp["new_string"]):
     reason = ("Edit с old_string == new_string ничего не меняет; "
               "перечитай файл через Read(file_path, offset, limit) и повтори с реальным old_string.")
-    n = bump_blocks(f"noop:{h}")
+    n = bump_blocks("noop")  # one counter: no-op Edits on different files are the same loop
     log_guard(d, "loop_guard", "stop" if n >= STOP_BLOCKS else "deny", "noop_edit")
     if n >= STOP_BLOCKS:
         clear_state()
@@ -122,7 +124,8 @@ if (name == "Edit" and isinstance(inp, dict)
         out["stopReason"] = f"loop guard stopped: {STOP_BLOCKS} consecutive no-op Edit calls ignored"
         print(json.dumps(out))
     else:
-        save_json(blocks_path, {"key": f"noop:{h}", "count": n})
+        keep = just_blocked()  # keep the last blocked hash: the 'repeat of the call just blocked' check survives
+        save_json(blocks_path, {"key": "noop", "count": n, **({"last_blocked": keep} if keep else {})})
         print(json.dumps(deny(reason)))
     sys.exit(0)
 

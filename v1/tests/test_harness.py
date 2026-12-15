@@ -3,6 +3,8 @@ import json, os, shutil, subprocess, sys, tempfile, time, unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "gate.py")
 START = os.path.join(ROOT, "scripts", "start.py")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from gate import MAX_BLOCKS  # noqa: E402  the tests must use the gate's own cap
 
 
 def sh(cwd, *cmd):
@@ -429,6 +431,63 @@ class LoopGuardTests(unittest.TestCase):
         self.assertEqual(0, r.returncode)
 
 
+class GaveUpSingleJsonTests(Base):
+    """After a detector GAVE_UP the gate prints exactly one JSON object and does not fall through to verify."""
+
+    def test_gave_up_prints_one_json_and_no_res_field(self):
+        os.makedirs(os.path.join(self.root, ".harness", "state"))
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump({"fails": {"s1": 3}}, f)
+        p = self.write(".harness/verify", "#!/usr/bin/env bash\nexit 1\n")  # not executable: used to add a 2nd JSON
+        os.chmod(p, 0o644)
+        out = self.call(GATE, {"session_id": "s1", "last_assistant_message": "Сейчас проверю:"})
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, out)
+        self.assertIn("gave up", json.loads(lines[0])["systemMessage"])
+        with open(os.path.join(self.root, ".harness", "state", "gate.jsonl")) as f:
+            rec = json.loads(f.read().splitlines()[-1])
+        self.assertEqual(rec["result"], "GAVE_UP")
+        self.assertNotIn("res", rec)
+        self.assertIs(rec["verify_exists"], True)  # a verify script exists; a detector GAVE_UP never runs it
+
+    def state(self):
+        with open(os.path.join(self.root, ".harness", "state", "gate.json")) as f:
+            return json.load(f)
+
+    def test_detector_gave_up_leaves_base_untouched(self):
+        """A detector give-up must not record the `base` tree: guard 3 skips verify when tree == base[sess],
+        so writing it there would mark an unchecked tree as settled for the rest of the session."""
+        self.verify("exit 1")
+        self.start()                     # SessionStart records base[s1] = the tree at startup
+        startup_tree = self.base()
+        self.write("a.txt", "dirty")     # a new tree; verify has never run on it
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump({"base": {"s1": startup_tree}, "fails": {"s1": MAX_BLOCKS}}, f)
+        out = self.call(GATE, {"session_id": "s1", "last_assistant_message": "Сейчас проверю:"})
+        self.assertIn("gave up", json.loads(out)["systemMessage"])
+        self.assertEqual(self.base(), startup_tree)
+        # the next clean stop must still run verify on that unverified tree
+        r = json.loads(self.call(GATE, {"session_id": "s1"}))
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("exited 1", r["reason"])
+        self.assertIn("attempt 1/%d" % MAX_BLOCKS, r["reason"])
+
+    def test_verify_gave_up_records_base(self):
+        """The give-up that DOES record base: after 3 failing verify runs the same tree is not re-run."""
+        self.verify("exit 1")
+        self.start()
+        self.write("a.txt", "dirty")
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump({"fails": {"s1": MAX_BLOCKS}}, f)
+        out = self.call(GATE, {"session_id": "s1"})
+        self.assertIn("gave up", json.loads(out)["systemMessage"])
+        given_up_tree = self.base()
+        self.assertNotEqual(given_up_tree, "nogit")
+        runs = self.runs()
+        self.assertEqual(self.call(GATE, {"session_id": "s1"}).strip(), "")  # same tree: verify skipped
+        self.assertEqual(self.runs(), runs)  # verify was not run again
+
+
 class DetectorTests(Base):
     """Lead-in/empty-turn and task-completion detectors: run on ANY tree, even without .harness/verify."""
 
@@ -599,6 +658,14 @@ class DetectorTaskTests(DetectorTests):
         self.write(".harness/task.md", "Goal: X\n- [x] шаг 1\n- [x] шаг 2\n")
         self.write("a.txt", "2")
         self.assertIsNone(self.gate_t())
+
+    def test_custom_status_open_box_with_template_legend_blocks(self):
+        """The template's `# legend: not started | ...` line must not mask open boxes under a custom Status."""
+        tpl = open(os.path.join(ROOT, "templates", "task.md"), encoding="utf-8").read()
+        self.write(".harness/task.md", tpl.replace("Status: not started", "Status: working on parser"))
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
 
     def test_no_task_md_is_noop(self):
         self.write("a.txt", "2")

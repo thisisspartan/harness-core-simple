@@ -6,12 +6,12 @@ Evolution rule: every hook must have a measured reason to exist, minimal overhea
 
 - **SessionStart** (startup, resume, clear, compact, fork): prints the kernel, `.harness/task.md` and live state as context.
 - **Stop**: runs `.harness/verify` (a script you own; exit 0 = pass). While it fails, the stop is blocked, at most 3 times in a row.
-- **PreToolUse** (`loop_guard.py`): blocks a runaway agent — 8 identical tool calls (`HARNESS_LOOP_SAME_N`, 3 in the Strata example) or 3 cycles of length 2..4 in a row, per session and agent. Blocks 1 and 2 only deny the call; the 3rd consecutive block (`STOP_BLOCKS=3`) stops the loop with `continue: false` + `permissionDecision: deny` and clears the guard state. A no-op `Edit` (`old_string == new_string`) is counted the same way (key `noop:<hash>`).
+- **PreToolUse** (`loop_guard.py`): blocks a runaway agent — 8 identical tool calls (`HARNESS_LOOP_SAME_N`, 3 in the Strata example) or 3 cycles of length 2..4 in a row, per session and agent. Blocks 1 and 2 only deny the call; the 3rd consecutive block (`STOP_BLOCKS=3`) stops the loop with `continue: false` + `permissionDecision: deny` and clears the guard state. A no-op `Edit` (`old_string == new_string`) counts in the same per-agent counter of consecutive blocks, whatever the kind of loop; only an allowed call resets it.
 - **PreCompact** (`precompact.py`): prints a plain-text briefing (task.md + changed files) for the summarizer; writes nothing to disk.
 - **digest** subagent: runs noisy commands in an isolated context.
 - **/harness-core:harness-init**: creates `.harness/verify`, the task file and `.gitignore` entries.
 - `loop_guard` interventions append one JSONL line to `.harness/state/guard.jsonl` (`ts/session/agent/tool/guard/action/reason`) — only in projects that already have `.harness/`; allowed calls are not logged.
-- After `/harness-core:harness-init` creates `.harness/verify`, add `"Edit(.harness/verify)"` to `permissions.deny` of the project's `.claude/settings.local.json` so the model cannot rewrite its own checker with Edit/Write.
+- `/harness-core:harness-init` adds `"Edit(**/.harness/verify)"` to `permissions.deny` of the project's `.claude/settings.local.json` in the run that creates `.harness/verify` (never on a re-run), so the model cannot rewrite its own checker with Edit/Write. Remove the rule to let the model change verify. The `**/` form also covers a nested `sub/.harness/verify`, which the plain relative form does not. A Bash write is not covered (only a sandbox closes that).
 - **/harness-core:stopdiag**: when the operator says the agent stopped or stalled, classifies the stop from `.harness/state` logs (`CLASS` codes; knowledge base in `docs/STOP-DIAGNOSIS.md`).
 
 Install: `claude plugin install` from your marketplace, or `claude --plugin-dir /path/to/harness-core`.

@@ -211,10 +211,47 @@ class PreCompactTest(unittest.TestCase):
         self.assertLessEqual(len(p.stdout), 4000)
         self.assertEqual(os.listdir(os.path.join(self.tmp, ".harness")), ["task.md"])  # stdout only, nothing written
 
+    def test_project_dir_env_beats_cwd(self):
+        sub = os.path.join(self.tmp, "sub")
+        os.makedirs(sub)
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("# Task\nGoal: from project root\n")
+        p = run_hook("precompact.py", {"cwd": sub}, env={"CLAUDE_PROJECT_DIR": self.tmp})
+        self.assertIn("from project root", p.stdout)
+
+    def test_truncated_task_is_marked(self):
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("T" * 3000)
+        p = run_hook("precompact.py", {"cwd": self.tmp})
+        self.assertIn("[truncated: 500 chars omitted", p.stdout)
+        short = os.path.join(self.tmp, ".harness", "task.md")
+        with open(short, "w", encoding="utf-8") as f:
+            f.write("short\n")
+        self.assertNotIn("truncated", run_hook("precompact.py", {"cwd": self.tmp}).stdout)
+
     def test_broken_input_fails_open(self):
         p = subprocess.run([sys.executable, os.path.join(SCRIPTS, "precompact.py")],
                            input="not-json", capture_output=True, text=True, cwd=self.tmp)
         self.assertEqual(p.returncode, 0)
+
+
+class HarnessInitSkillContractTest(unittest.TestCase):
+    """harness-init must protect the verify script with the one rule form that works (Claude Code permissions docs)."""
+
+    def setUp(self):
+        with open(os.path.join(HERE, "..", "skills", "harness-init", "SKILL.md"), encoding="utf-8") as f:
+            self.text = f.read()
+
+    def test_edit_deny_form(self):
+        self.assertIn('"Edit(**/.harness/verify)"', self.text)
+        self.assertNotIn('"Edit(.harness/verify)"', self.text)  # measured: does not cover sub/.harness/verify
+        self.assertNotIn("Write(.harness/verify)", self.text)  # Write(path) rules match nothing
+        self.assertNotIn("Edit(/.harness/verify)", self.text)  # `/` anchors at the --settings file's directory
+
+    def test_rule_only_on_the_run_created_verify(self):
+        self.assertIn("never on a re-run", self.text)
 
 
 class HooksContractTest(unittest.TestCase):

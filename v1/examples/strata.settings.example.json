@@ -1,6 +1,7 @@
 {
   "language": "Russian",
   "effortLevel": "medium",
+  "outputStyle": "Concise",
   "env": {
     "ANTHROPIC_BASE_URL": "http://YOUR_STRATA_HOST:8080",
     "ANTHROPIC_AUTH_TOKEN": "local-dummy",

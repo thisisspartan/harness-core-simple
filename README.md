@@ -78,12 +78,12 @@ flowchart LR
     R -- да --> X["блок 1..2: exit 2 + stderr<br/>(no-op Edit: permissionDecision deny)"]
     H --> AB{3 цикла длины 2..4?<br/>A-B-A-B-A-B, A-B-C x3, ...}
     AB -- да --> X
-    X --> C{3-й подряд блок<br/>того же цикла?}
+    X --> C{3-й подряд блок<br/>(любого вида: цикл, повтор, no-op Edit)?}
     C -- да --> S["`continue: False` + deny<br/>state очищен"]
     R -- нет --> OK[пропустить, счётчик блоков сброс]
     AB -- нет --> OK
 ```
-Хеширует `tool_name + payload`, поэтому Read разных диапазонов — не повтор. Пороги: `SAME_N=8` (в Strata-примере `HARNESS_LOOP_SAME_N=3`), `PAIR_CYCLES=3`, `PERIODS=(2,3,4)`, `CAP=max(SAME_N, PAIR_CYCLES*4)`; `STOP_BLOCKS=3` — на 3-м подряд заблокированном вызове гард останавливает цикл (`continue: False` + `permissionDecision: deny`) и чистит history/blocks. No-op `Edit` (`old_string == new_string`) считается отдельным ключом `noop:<hash>`: 1-й и 2-й — deny, 3-й подряд — остановка. Разрешённый вызов сбрасывает счётчик блоков. Пер-сессия и пер-агент. Каждая сработка пишется одной строкой в `.harness/state/guard.jsonl` (`action=deny|stop`); чистые вызовы не логируются.
+Хеширует `tool_name + payload`, поэтому Read разных диапазонов — не повтор. Пороги: `SAME_N=8` (в Strata-примере `HARNESS_LOOP_SAME_N=3`), `PAIR_CYCLES=3`, `PERIODS=(2,3,4)`, `CAP=max(SAME_N, PAIR_CYCLES*4)`; `STOP_BLOCKS=3` — на 3-м подряд заблокированном вызове гард останавливает цикл (`continue: False` + `permissionDecision: deny`) и чистит history/blocks. No-op `Edit` (`old_string == new_string`) считается в том же счётчике подряд идущих блокировок (один счётчик на агента, вид цикла не важен; в логе `noop_edit`): 1-й и 2-й — deny, 3-й подряд — остановка. Только разрешённый вызов сбрасывает счётчик блоков. Пер-сессия и пер-агент. Каждая сработка пишется одной строкой в `.harness/state/guard.jsonl` (`action=deny|stop`); чистые вызовы не логируются.
 
 ### 4. precompact.py (PreCompact) — брифинг перед сжатием
 Перед авто- или ручной компакцией печатает в stdout plain-текст ≤4000 символов (правила саммари + `.harness/task.md` + `git status --short`) — саммаризатор входит в компакцию с актуальным состоянием. На диск не пишет ничего.
