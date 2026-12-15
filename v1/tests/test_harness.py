@@ -405,6 +405,20 @@ class StartTests(Base):
         out = self.call(START, {"session_id": "s1"}, env={"ANTHROPIC_MODEL": "qwen3.8-local"})
         self.assertIn("digest rule: subagent", out)
 
+    def test_both_model_vars_unset_or_empty_keep_the_subagent_rule(self):
+        """`None == None` and `"" == ""` are not evidence of one local GPU: an unset env must not
+        rewrite the kernel."""
+        out = self.call(START, {"session_id": "s1"},
+                        env={"ANTHROPIC_MODEL": "", "CLAUDE_CODE_SUBAGENT_MODEL": ""})
+        self.assertIn("digest rule: subagent", out)
+        self.assertIn("(>~100 lines)", out)
+        env = {k: v for k, v in clean_env(CLAUDE_PROJECT_DIR=self.root).items()
+               if k not in ("ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")}
+        r = subprocess.run([sys.executable, START], input=json.dumps({"session_id": "s2"}),
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("digest rule: subagent", r.stdout)
+
 
 GUARD = os.path.join(ROOT, "scripts", "loop_guard.py")
 
