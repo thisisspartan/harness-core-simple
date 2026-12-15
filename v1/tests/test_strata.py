@@ -237,6 +237,96 @@ class PreCompactTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
 
 
+def tu(name, path):
+    return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": name, "input": {"file_path": path}, "id": "id%d" % len(path)}]}})
+
+
+class PreCompactRecentTest(unittest.TestCase):
+    """The `--- recently inspected ---` block: coordinates the summarizer would otherwise lose."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pc-recent-")
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", self.tmp])
+
+    def transcript(self, lines):
+        path = os.path.join(self.tmp, "session.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def brief(self, transcript):
+        return run_hook("precompact.py", {"cwd": self.tmp, "hook_event_name": "PreCompact",
+                                          "trigger": "auto", "transcript_path": transcript})
+
+    def test_newest_first_unique_and_other_tools_ignored(self):
+        path = self.transcript([
+            tu("Read", "/p/first.py"),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "cat /p/first.py"}}]}}),
+            tu("Edit", "/p/second.py"),
+            tu("Read", "/p/first.py"),        # duplicate: listed once, at its newest position
+            tu("Write", "/p/third.py"),
+        ])
+        p = self.brief(path)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--- recently inspected", p.stdout)
+        block = p.stdout.split("--- recently inspected", 1)[1].splitlines()[1:]
+        self.assertEqual(block, ["Write /p/third.py", "Read /p/first.py", "Edit /p/second.py"])
+        self.assertNotIn("/p/first.py\nRead /p/first.py", p.stdout)
+
+    def test_no_transcript_path_keeps_the_old_brief(self):
+        p = run_hook("precompact.py", {"cwd": self.tmp, "hook_event_name": "PreCompact", "trigger": "auto"})
+        self.assertNotIn("recently inspected", p.stdout)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_only_the_tail_is_read(self):
+        # the first path sits far outside the 256 KB tail: it must not appear
+        filler = json.dumps({"type": "user", "message": {"role": "user", "content": "x" * 5000}})
+        lines = [tu("Read", "/p/ancient.py")] + [filler] * 100 + [tu("Read", "/p/fresh.py")]
+        path = self.transcript(lines)
+        self.assertGreater(os.path.getsize(path), 256 << 10)
+        out = self.brief(path).stdout
+        self.assertIn("/p/fresh.py", out)
+        self.assertNotIn("/p/ancient.py", out)
+
+    def test_cap_is_respected_and_lines_stay_whole(self):
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("T" * 3000)  # TASK_CAP 2500 + truncation notice: little room left
+        paths = ["/p/%s_%d.py" % ("deep" * 8, i) for i in range(15)]
+        p = self.brief(self.transcript([tu("Read", x) for x in paths]))
+        self.assertLessEqual(len(p.stdout), 4000)
+        self.assertIn("[truncated: 500 chars omitted", p.stdout)
+        rows = p.stdout.split("--- recently inspected", 1)[1].splitlines()[1:]
+        self.assertTrue(rows, "the block must keep at least one path")
+        for row in rows:
+            self.assertRegex(row, r"^(Read|Edit|Write) \S+$|^\[\d+ more omitted\]$")
+        listed = [r for r in rows if r.startswith("Read ")]
+        self.assertTrue(all(x in paths for x in [r.split(" ", 1)[1] for r in listed]))
+
+    def test_at_most_15_unique_paths(self):
+        paths = ["/p/f%02d.py" % i for i in range(25)]
+        out = self.brief(self.transcript([tu("Read", x) for x in paths])).stdout
+        rows = out.split("--- recently inspected", 1)[1].splitlines()[1:]
+        self.assertEqual(len(rows), 15)
+        self.assertEqual(rows[0], "Read /p/f24.py")   # newest first
+        self.assertEqual(rows[-1], "Read /p/f10.py")
+
+    def test_missing_or_broken_transcript_fails_open(self):
+        p = self.brief(os.path.join(self.tmp, "no-such-transcript.jsonl"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("recently inspected", p.stdout)
+        broken = os.path.join(self.tmp, "broken.jsonl")
+        with open(broken, "w", encoding="utf-8") as f:
+            f.write("{not json}\n" + tu("Read", "/p/ok.py")[:-1] + "\n")
+        p = self.brief(broken)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("PreCompact briefing", p.stdout)
+
+
 class HarnessInitSkillContractTest(unittest.TestCase):
     """harness-init must protect the verify script with the one rule form that works (Claude Code permissions docs)."""
 

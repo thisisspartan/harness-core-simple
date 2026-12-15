@@ -14,6 +14,9 @@ if hasattr(sys.stdout, "reconfigure"):
 
 OUT_CAP = 4000
 TASK_CAP = 2500
+TAIL_BYTES = 256 << 10   # only the tail of the transcript is read: a 70 MB file stays on disk
+RECENT_MAX = 15
+INSPECT_TOOLS = ("Read", "Edit", "Write")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -21,6 +24,72 @@ try:
 except Exception:  # noqa: BLE001 - fail open: fall back to the old rule
     def project_root(payload):
         return payload.get("cwd") or os.getcwd()
+
+
+def recent_lines(transcript_path):
+    """Up to RECENT_MAX most recent unique paths the session opened with Read/Edit/Write.
+
+    The summarizer keeps intent but loses coordinates; after a compact the model re-reads the
+    same files it had already inspected (measured 15.12 by scripts/metrics.py: 48.5% of the calls
+    after the first compaction in self-aware, 42.3% in infer-mon). Newest first.
+    Fail open: any problem returns []."""
+    try:
+        size = os.path.getsize(transcript_path)
+        with open(transcript_path, "rb") as f:
+            if size > TAIL_BYTES:
+                f.seek(size - TAIL_BYTES)
+                f.readline()  # whatever the seek landed inside
+            blob = f.read()
+    except OSError:
+        return []
+    found = []
+    for raw in blob.decode("utf-8", "replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        msg = rec.get("message") if isinstance(rec, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        blocks = content if isinstance(content, list) else []
+        for b in blocks:
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("name") not in INSPECT_TOOLS:
+                continue
+            inp = b.get("input")
+            path = inp.get("file_path") if isinstance(inp, dict) else None
+            if isinstance(path, str) and path.strip():
+                found.append("%s %s" % (b["name"], path.strip()))
+    out, seen = [], set()
+    for entry in reversed(found):
+        path = entry.split(" ", 1)[1]
+        if path in seen:
+            continue
+        seen.add(path)
+        out.append(entry)
+        if len(out) == RECENT_MAX:
+            break
+    return out
+
+
+def fit_recent(base, lines, cap):
+    """Append the block only as far as the output cap allows; whole lines only."""
+    if not lines:
+        return base
+    header = "--- recently inspected (newest first, from the transcript tail) ---"
+    body = base + "\n\n" + header
+    used, kept = len(body), []
+    for i, line in enumerate(lines):
+        reserve = 30 if i < len(lines) - 1 else 0  # room for the "[N more omitted]" notice
+        if used + 1 + len(line) + reserve > cap:
+            break                                  # whole lines only: a cut path is worse than none
+        kept.append(line)
+        used += 1 + len(line)
+    omitted = len(lines) - len(kept)
+    if omitted and used + 1 + len("[N more omitted]") <= cap:
+        kept.append("[%d more omitted]" % omitted)
+    return body + ("\n" + "\n".join(kept) if kept else "")
 
 
 def main():
@@ -52,7 +121,14 @@ def main():
             parts.append("--- git status --short ---\n" + p.stdout.strip()[:800])
     except Exception:
         pass
-    print("\n\n".join(parts)[:OUT_CAP])
+    text = "\n\n".join(parts)
+    transcript = d.get("transcript_path")
+    if isinstance(transcript, str) and transcript:
+        try:
+            text = fit_recent(text, recent_lines(transcript), OUT_CAP)
+        except Exception:  # noqa: BLE001 - the block is a bonus, never a reason to break the brief
+            pass
+    print(text[:OUT_CAP])
 
 
 if __name__ == "__main__":
