@@ -123,6 +123,27 @@ def last_gate(root):
     return "none yet"
 
 
+def seed_fastcheck_snapshot(root):
+    """Baseline of the tree at SessionStart: fastcheck.py diffs against it, so the first batch of
+    changes in a session is detected even when fastcheck has no previous state (FAST_INIT would
+    otherwise snapshot the tree AFTER the change). Silently skips non-harness projects."""
+    try:
+        if not os.path.isdir(os.path.join(root, ".harness")):
+            return
+        from fastcheck import list_files
+        files = list_files(root)
+        if files is None:
+            return
+        d = os.path.join(root, ".harness", "state")
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, "fastcheck.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(files, f)
+        os.replace(tmp, os.path.join(d, "fastcheck.json"))
+    except Exception:  # noqa: BLE001 - a seed failure must not break SessionStart
+        pass
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -159,6 +180,7 @@ def main():
                % (branch, dirty, payload.get("source", "?"), PLUGIN_ROOT, loop_same_n(),
                   gate_desc, last_gate(root), gate_errors(root), digest_rule))
     print("\n\n".join(out))
+    seed_fastcheck_snapshot(root)
     sess, tree = payload.get("session_id"), tree_id(root)
     if sess and tree:  # tree at session start: the gate skips a session that changed nothing
         st = load_state(root)

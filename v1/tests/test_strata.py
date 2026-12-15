@@ -592,7 +592,7 @@ class HooksContractTest(unittest.TestCase):
                             referenced.add(name)
                             self.assertTrue(os.path.isfile(os.path.join(SCRIPTS, name)),
                                             f"{event} references missing {name}.py")
-        self.assertEqual(referenced, {"start.py", "gate.py", "loop_guard.py", "precompact.py"})
+        self.assertEqual(referenced, {"start.py", "gate.py", "loop_guard.py", "precompact.py", "fastcheck.py"})
         # metrics.py must stay out of the hooks: it is a reporter the operator runs by hand,
         # a hook would make it write cost/state reads into every session's hot path
         with open(hooks_path, encoding="utf-8") as f:
