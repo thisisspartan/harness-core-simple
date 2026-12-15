@@ -1,6 +1,6 @@
 {
   "name": "harness-core",
   "version": "1.0.0",
-  "description": "Minimal Claude Code harness: task handoff at session start and a verify gate at Stop.",
+  "description": "Minimal Claude Code harness: kernel+task handoff at session start, loop guard on PreToolUse, pre-compact brief, a verify gate at Stop, 3 skills.",
   "author": { "name": "operator" }
 }

@@ -2,7 +2,7 @@
 
 # harness-core-simple
 
-Минимальный харнесс для Claude Code: **4 хука, 1 субагент, 2 скилла**. Всё остальное — нативный Claude Code.
+Минимальный харнесс для Claude Code: **4 хука, 1 субагент, 3 скилла**. Всё остальное — нативный Claude Code.
 Идея харнесса — **focused context**: главный контекст модели должен содержать только цель, решение и доказательства, а не шум, историю и самоповторы.
 
 ## Что такое focused context
@@ -36,7 +36,7 @@ flowchart TD
     HK --> S4[PreCompact → precompact.py]
     HK --> S5[Stop → gate.py]
     P --> AG[agents/digest.md]
-    P --> SK[skills: harness-init · rethink]
+    P --> SK[skills: harness-init · rethink · stopdiag]
     P --> TP[templates: kernel.md · task.md]
     S1 -- печатает --> TP
     S5 -- запускает --> V[".harness/verify<br/>(скрипт проекта)"]
@@ -129,6 +129,6 @@ claude --plugin-dir /path/to/harness-core-simple/v1
 /harness-core:harness-init
 ```
 
-Требования: git, python3. Проверено (14.12) на **2.1.311** и на **2.1.88**: `claude plugin validate` — ✔ на обоих, live E2E (`v1/tests/e2e/run.sh`) — проходит на обоих (красный сценарий `FAIL,FAIL,FAIL,GAVE_UP`, зелёный `PASS`). Юнит-тесты: `cd <корень репозитория> && python3 -m unittest discover -s v1/tests` — 234 теста, OK (16.12, 2.1.311; число растёт с каждой проверкой — считать вывод команды, а не это число).
+Требования: git, python3. Проверено (14.12) на **2.1.311** и на **2.1.88**: `claude plugin validate` — ✔ на обоих, live E2E (`v1/tests/e2e/run.sh`) — проходит на обоих (красный сценарий `FAIL,FAIL,FAIL,GAVE_UP`, зелёный `PASS`). Юнит-тесты: `cd <корень репозитория> && python3 -m unittest discover -s v1/tests` — 244 теста, OK (16.12, 2.1.311; число растёт с каждой проверкой — считать вывод команды, а не это число).
 Раньше на 2.1.88 весь файл хуков не проходил регистрацию (`Registered 0 hooks` — плагин грузится, но guard'ы мертвы) из-за ключа `PostToolBatch`; после его удаления (правило эволюции: 0 реальных сработок на IQ3_XXS) совместимость с 2.1.88 восстановилась. `PreCompact` на 2.1.88 в E2E не проверялся — сценарий компакции не запускает.
 Kill switch гейта: `HARNESS_GATE=0`. Тесты: `python3 -m unittest discover -s v1/tests`.

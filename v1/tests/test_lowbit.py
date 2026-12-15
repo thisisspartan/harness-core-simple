@@ -75,8 +75,11 @@ class LoopCycleTest(unittest.TestCase):
         self.assertIs(out["continue"], False)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("blocked", out["stopReason"])
-        # guard state is cleared so the next run in the session starts clean
-        self.assertEqual([f for f in os.listdir(os.path.join(self.tmp, "claude-loop-guard"))], [])
+        # guard state is cleared so the next run in the session starts clean.
+        # The flock lock file stays: it holds no state, and unlinking it while another guard waits on
+        # it would reintroduce the race (a fresh open() then locks a different inode). See D2 (16.12).
+        files = [f for f in os.listdir(os.path.join(self.tmp, "claude-loop-guard")) if not f.endswith(".lock")]
+        self.assertEqual(files, [])
 
     def test_third_ignored_block_stopped(self):
         first, _, last = self.drive(["echo x"] * 5, "same")  # SAME_N=3 -> blocks on 3rd, 4th, 5th

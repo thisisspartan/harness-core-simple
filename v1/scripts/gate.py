@@ -5,7 +5,8 @@
    or with no visible text at all — read the last assistant turn from transcript_path (text blocks only).
 2. task_incomplete: .harness/task.md says the task is still in progress (explicit active status, or unchecked
    `- [ ]` boxes when the Status is not done/waiting/"not started"; the git tree is NOT inspected).
-   Done / waiting-for-operator statuses always pass.
+   Waiting-for-operator status always passes; a done status passes only when its acceptance boxes are all
+   checked (D3, 16.12) and never when an active word also matches («В РАБОТЕ, ждём оператора» blocks).
 3. .harness/verify: unchanged legacy gate — runs on an unverified tree, blocks while it fails.
 Detectors run ALWAYS (even on a clean/verified tree, even with no verify script or no git). Every read that
 fails (no transcript, broken JSON) fails OPEN: a broken gate must never break the session."""
@@ -48,7 +49,6 @@ PROMISE_RE = re.compile(  # verb-based: «Сейчас всё работает»
     r"(?:let me|let's|i'll|i will|i'm going to|i am going to|going to)\b",
     re.I | re.U)
 DONE_RE = re.compile(r"(ВЫПОЛНЕНО|ЗАКРЫТ|\bDONE\b)", re.IGNORECASE)
-NEG_RE = re.compile(r"(?:НЕ|NOT)\s*$", re.IGNORECASE)
 ACTIVE_RE = re.compile(r"(В РАБОТЕ|В ПРОЦЕССЕ|IN PROGRESS|НЕ ВЫПОЛНЕНО|NOT DONE|НЕ ЗАКРЫТ)", re.IGNORECASE)
 WAIT_RE = re.compile(r"(ОЖИДАН|WAITING|BLOCKED|ОПЕРАТОР)", re.IGNORECASE)
 STATUS_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:Status|Phase):\s*(.*)$")
@@ -200,17 +200,17 @@ def task_reason(root):
                     status = line.strip().lstrip("-* ").strip()
                     break
     if status:
-        if WAIT_RE.search(status):
-            return None
+        # Order matters (D3, 16.12): ACTIVE first — «В РАБОТЕ, ждём оператора» is in progress, not waiting.
         if ACTIVE_RE.search(status):
             return "task_incomplete"
-        m = DONE_RE.search(status)
-        if m:
-            if NEG_RE.search(status[max(0, m.start() - 6):m.start()]):
-                return "task_incomplete"
+        if WAIT_RE.search(status):
             return None
-    if status and NOT_STARTED_RE.search(status):  # the parsed Status only: the template's `# legend:` line
-        return None                                # also contains "not started" and must not mask open boxes
+        # DONE must anchor at the start of Status: 'partially done' is not done.
+        # Strict rule (operator 16.12): an anchored DONE with unchecked boxes is not done either.
+        if DONE_RE.match(status):
+            return "task_incomplete" if BOX_RE.search(txt) else None
+        if NOT_STARTED_RE.search(status):  # the parsed Status only: the template's `# legend:` line
+            return None                    # also contains "not started" and must not mask open boxes
     if BOX_RE.search(txt):
         return "task_incomplete"
     return None

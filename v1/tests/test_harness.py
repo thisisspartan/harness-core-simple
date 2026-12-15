@@ -1,4 +1,5 @@
 import json, os, shutil, subprocess, sys, tempfile, time, unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -448,6 +449,28 @@ class StartTests(Base):
         self.write("a.txt", "2")
         self.assertIn("dirty_files=1", self.start(sess="s2"))
 
+    def test_gate_errors_zero_when_no_error_log(self):
+        self.assertIn("gate_errors=0", self.start())
+
+    def test_gate_errors_shows_count_and_last_error(self):
+        import datetime as _dt
+        ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+        self.write(".harness/state/gate_errors.jsonl",
+                   json.dumps({"ts": ts, "session": "s1", "error": "ValueError", "msg": "x"}) + "\n"
+                   + json.dumps({"ts": ts, "session": "s1", "error": "KeyError", "msg": "y"}) + "\n")
+        out = self.start()
+        self.assertIn("gate_errors=2 last=KeyError", out)
+
+    def test_gate_errors_observability_does_not_change_gate(self):
+        """Fail-open diagnostics must not create a block: with an error log and a passing verify the gate still passes."""
+        self.verify("exit 0")
+        self.start()
+        self.write(".harness/state/gate_errors.jsonl",
+                   json.dumps({"ts": "2026-12-15T00:00:00+0000", "session": "s1", "error": "ValueError"}) + "\n")
+        self.write("a.txt", "2")
+        self.assertIsNone(self.gate())
+        self.assertIn("gate_errors=1 last=ValueError", self.start(sess="s2"))
+
     def test_state_prints_plugin_root_and_loop_same_n(self):
         out = self.start()
         self.assertIn("plugin_root=%s" % ROOT, out)  # start.py lives in <ROOT>/scripts: the plugin dir is <ROOT>
@@ -461,6 +484,7 @@ class StartTests(Base):
         out = self.start()
         self.assertIn("delegate noisy output (>~100 lines) to `harness-core:digest`", out)
         self.assertIn("digest rule: subagent", out)
+        self.assertNotIn("<!--digest-->", out)  # the marker locates the line; it never reaches the prompt
 
     def test_same_model_subagent_switches_the_kernel_to_the_disk_rule(self):
         """A digest subagent on one local GPU runs the same model and pays for a second full prompt."""
@@ -469,8 +493,9 @@ class StartTests(Base):
         self.assertIn("# Harness kernel", out)                 # the kernel is rewritten, never dropped
         self.assertIn("`mkdir -p .harness/out` first, redirect it to .harness/out/<name>.log", out)
         self.assertIn("tail -n 60", out)
-        self.assertIn("only for >400 lines", out)
         self.assertNotIn("(>~100 lines)", out)
+        self.assertNotIn(">400 lines", out)  # the digest tail is gone: Agent is denied in the local config
+        self.assertNotIn("<!--digest-->", out)
         self.assertIn("digest rule: local disk", out)
 
     def test_local_single_gpu_flag_alone_switches_the_rule(self):
@@ -501,6 +526,52 @@ class StartTests(Base):
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("digest rule: subagent", r.stdout)
+
+    def test_apply_digest_rule_marker_semantics(self):
+        import start
+        kern = "line one\nnoisy line <!--digest-->\nline three\n"
+        k, rule = start.apply_digest_rule(kern, single=True)
+        self.assertEqual(k, "line one\n%s\nline three" % start.LOCAL_CLAUSE)
+        self.assertIn("local disk", rule)
+        k, rule = start.apply_digest_rule(kern, single=False)  # marker stripped, line text kept
+        self.assertEqual(k, "line one\nnoisy line\nline three")
+        self.assertEqual(rule, "subagent")
+
+    def test_kernel_without_marker_is_reported_not_silently_ignored(self):
+        import start
+        kern = "# Harness kernel\nno marker anywhere\n"
+        k, rule = start.apply_digest_rule(kern, single=True)
+        self.assertEqual(k, kern)  # untouched: a drifted template must not corrupt the kernel
+        self.assertIn("template mismatch", rule)
+
+    def test_startup_purges_stale_guard_files_but_keeps_fresh(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        gdir = os.path.join(d.name, "claude-loop-guard")
+        os.makedirs(gdir)
+        old, fresh = os.path.join(gdir, "old.json"), os.path.join(gdir, "fresh.json")
+        with open(old, "w") as f:
+            f.write("{}")
+        with open(fresh, "w") as f:
+            f.write("{}")
+        stale = time.time() - 8 * 86400
+        os.utime(old, (stale, stale))
+        self.call(START, {"session_id": "s1", "source": "startup"}, env={"TMPDIR": d.name})
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(fresh))  # running sessions are never touched
+
+    def test_compact_source_does_not_purge(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        gdir = os.path.join(d.name, "claude-loop-guard")
+        os.makedirs(gdir)
+        old = os.path.join(gdir, "old.json")
+        with open(old, "w") as f:
+            f.write("{}")
+        stale = time.time() - 8 * 86400
+        os.utime(old, (stale, stale))
+        self.call(START, {"session_id": "s1", "source": "compact"}, env={"TMPDIR": d.name})
+        self.assertTrue(os.path.exists(old))
 
 
 GUARD = os.path.join(ROOT, "scripts", "loop_guard.py")
@@ -563,6 +634,24 @@ class LoopGuardTests(unittest.TestCase):
         # sub1's different history does not reset main's
         self.assertEqual(0, self.bash("ls", agent="sub1")[0])
         self.assertEqual(2, self.bash("ls", agent="main")[0])
+
+    def test_parallel_calls_do_not_clobber_history(self):
+        """D2 (16.12): load_history -> save_json is a read-modify-write with no locking; the auditor
+        measured 40 parallel calls leaving 9 history entries at CAP=12 (lost updates). N=16 distinct
+        allowed calls in parallel must leave exactly min(N, CAP)=12 unique hashes."""
+        def fire(i):
+            env = clean_env(TMPDIR=self.tmp.name)
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "cmd%02d" % i},
+                                  "session_id": "race", "agent_id": "main", "cwd": self.tmp.name})
+            r = subprocess.run([sys.executable, GUARD], input=payload,
+                               capture_output=True, text=True, env=env)
+            return r.returncode, r.stderr
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            codes = list(ex.map(fire, range(16)))
+        self.assertEqual([(0, "")] * 16, codes)  # distinct calls: all allowed
+        with open(os.path.join(self.tmp.name, "claude-loop-guard", "race__main.json"), encoding="utf-8") as f:
+            hist = json.load(f)
+        self.assertEqual(12, len(set(hist)))  # CAP = max(SAME_N 8, PAIR_CYCLES*max(PERIODS) 12)
 
     def test_garbage_stdin_fail_open(self):
         env = clean_env(TMPDIR=self.tmp.name, LC_ALL="C")
@@ -1074,6 +1163,46 @@ class DetectorTaskTests(DetectorTests):
         r = self.gate_t()
         self.assertEqual(r["decision"], "block")
         self.assertIn("task_incomplete", r["reason"])
+
+    # --- D3 (16.12): status/checkbox consistency. Tests first; each one reproduces a hole. ---
+
+    def test_active_beats_waiting_status_blocks(self):
+        """"В РАБОТЕ, ждём оператора": WAIT_RE used to match first and pass. Active status must block."""
+        self.write(".harness/task.md", "Status: В РАБОТЕ, ждём оператора\n- [ ] недделано\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_partial_done_with_open_boxes_blocks(self):
+        """DONE_RE.search matched 'done' inside 'partially done' and skipped the box check."""
+        self.write(".harness/task.md", "Status: partially done\n- [ ] rest\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_vypolneno_chastialno_with_open_boxes_blocks(self):
+        self.write(".harness/task.md", "Status: ВЫПОЛНЕНО частично\n- [ ] остаток\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_done_with_open_boxes_blocks(self):
+        """Strict rule (operator 16.12): `Status: ВЫПОЛНЕНО` with unchecked acceptance boxes is not done."""
+        self.write(".harness/task.md", "Status: ВЫПОЛНЕНО\nAcceptance:\n- [ ] критерий 2\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_finished_with_open_boxes_blocks(self):
+        """`finished` is not in DONE_RE: it must not pass with open boxes (BOX_RE path)."""
+        self.write(".harness/task.md", "Status: finished\n- [ ] rest\n")
+        r = self.gate_t()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("task_incomplete", r["reason"])
+
+    def test_done_with_all_boxes_checked_passes(self):
+        self.write(".harness/task.md", "Status: ВЫПОЛНЕНО\n- [x] критерий 1\n- [x] критерий 2\n")
+        self.assertIsNone(self.gate_t())
 
 
 class PayloadLogTests(Base):

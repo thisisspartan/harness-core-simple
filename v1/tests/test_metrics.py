@@ -127,6 +127,31 @@ class TranscriptCountersTests(SyntheticBase):
         self.assertEqual(m["tool_calls"], 0)
 
 
+class ToolUseDedupTests(SyntheticBase):
+    """Paired .jsonl records can repeat the same tool_use block with the same id: it must be
+    counted once (tools, tool_ts, read_keys). Blocks with id=None keep the old semantics."""
+
+    def test_same_tool_use_id_counted_once(self):
+        t = tool_use("2026-12-15T10:00:00.000Z", "Read", {"file_path": "a.py"})
+        path = self.transcript([t, dict(t),  # the exact same block echoed by a paired record
+                                tool_result("2026-12-15T10:00:01.000Z", "0123456789")])
+        m = metrics.transcript_metrics(path)
+        self.assertEqual(m["tool_calls"], 1)
+        self.assertEqual(m["tool_calls_by_name"], {"Read": 1})
+        self.assertEqual(m["duplicate_reads"], 0)   # not 1: the repeat is the same call, not a second one
+        self.assertEqual(m["unique_read_targets"], 1)
+
+    def test_blocks_without_id_are_not_deduped(self):
+        def noid(ts, inp):
+            return rec(ts, type="assistant", message={"role": "assistant",
+                        "content": [{"type": "tool_use", "name": "Read", "input": inp}]})
+        path = self.transcript([noid("2026-12-15T10:00:00.000Z", {"file_path": "a.py"}),
+                                noid("2026-12-15T10:00:01.000Z", {"file_path": "a.py"})])
+        m = metrics.transcript_metrics(path)
+        self.assertEqual(m["tool_calls"], 2)
+        self.assertEqual(m["duplicate_reads"], 1)
+
+
 class ReadEconomyTests(SyntheticBase):
     """16.12 stage B: per-path repeats, range overlap, post-compact repeats, allow-large usage.
     duplicate_reads keeps its old meaning (identical full tool_input) — asserted here too."""

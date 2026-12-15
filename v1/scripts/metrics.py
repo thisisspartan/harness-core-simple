@@ -192,6 +192,7 @@ def transcript_metrics(path, breakdown=False):
     err_reasons = collections.Counter()
     guard_blocked = 0       # tool_results whose text is a loop_guard deny (stderr marker, no guard.jsonl needed)
     guard_ids = set()       # api-request-blob records echo the same deny back: count each tool_use_id once
+    seen_tool_ids = set()   # paired .jsonl records repeat the same tool_use block: count each tool_use id once
     for r in iter_jsonl(path):
         records += 1
         if r is None:
@@ -211,6 +212,11 @@ def transcript_metrics(path, breakdown=False):
             if not isinstance(b, dict):
                 continue
             if b.get("type") == "tool_use":
+                tid = b.get("id")
+                if tid is not None:
+                    if tid in seen_tool_ids:
+                        continue  # a paired record repeats the same tool_use block: count it once
+                    seen_tool_ids.add(tid)
                 name = b.get("name") or "?"
                 tools[name] += 1
                 if dt:

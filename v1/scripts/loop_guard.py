@@ -8,7 +8,7 @@ Two-stage response (measured low-bit session, 14.12): the 1st and 2nd hit only b
 HARNESS_GATE=0 -> the guard never intervenes. State is isolated per (session_id, agent_id).
 Every blocked call is logged to .harness/state/guard.jsonl in projects that have .harness/.
 """
-import hashlib, json, os, re, shlex, sys, tempfile
+import fcntl, hashlib, json, os, re, shlex, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib import log_guard, loop_same_n, project_root  # noqa: E402
@@ -43,6 +43,16 @@ except Exception:
 dir_ = os.path.join(tempfile.gettempdir(), "claude-loop-guard")
 path = os.path.join(dir_, f"{sid}__{aid}.json")
 blocks_path = os.path.join(dir_, f"{sid}__{aid}.blocks.json")
+
+# D2 (16.12): load_history -> save_json is a read-modify-write; parallel agents (subagents, concurrent
+# tool calls) lost updates (measured: 40 parallel calls -> 9/12 entries). One exclusive flock per agent
+# serializes the whole check; the fd lives until exit, so every later read sees the committed state.
+try:
+    os.makedirs(dir_, exist_ok=True)
+    _lock_fd = open(os.path.join(dir_, f"{sid}__{aid}.lock"), "w")
+    fcntl.flock(_lock_fd, fcntl.LOCK_EX)
+except OSError:
+    _lock_fd = None  # fail open: no lock, the guard still works single-threaded as before
 
 
 def deny(reason):
