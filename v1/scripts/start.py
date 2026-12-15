@@ -17,8 +17,9 @@ TASK_MAX = 4000  # hooks' own cap is 10,000 chars; stay far below it
 
 # The kernel's digest clause, verbatim, so the rewrite below cannot silently drift from templates/kernel.md
 DIGEST_CLAUSE = "delegate noisy output (>~100 lines) to `harness-core:digest` (≤20-line verdict + file path)."
-LOCAL_CLAUSE = ("send noisy output to disk instead of a subagent: redirect it to .harness/out/<name>.log "
-                "and print `tail -n 60` of that file; use `harness-core:digest` only for >400 lines.")
+LOCAL_CLAUSE = ("send noisy output to disk instead of a subagent: `mkdir -p .harness/out` first, redirect it to "
+                ".harness/out/<name>.log and print `tail -n 60` of that file; use `harness-core:digest` only "
+                "for >400 lines.")
 
 
 def read(path):

@@ -14,9 +14,10 @@ if hasattr(sys.stdout, "reconfigure"):
 
 OUT_CAP = 4000
 TASK_CAP = 2500
-TAIL_BYTES = 256 << 10   # only the tail of the transcript is read: a 70 MB file stays on disk
 RECENT_MAX = 15
 INSPECT_TOOLS = ("Read", "Edit", "Write")
+TAIL_CAP = 2 << 20   # how far back we are willing to read at all: a 70 MB transcript stays on disk
+CHUNK = 256 << 10    # read in chunks from the end and stop as soon as RECENT_MAX unique paths are in
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -26,29 +27,14 @@ except Exception:  # noqa: BLE001 - fail open: fall back to the old rule
         return payload.get("cwd") or os.getcwd()
 
 
-def recent_lines(transcript_path):
-    """Up to RECENT_MAX most recent unique paths the session opened with Read/Edit/Write.
-
-    The summarizer keeps intent but loses coordinates; after a compact the model re-reads the
-    same files it had already inspected (measured 15.12 by scripts/metrics.py: 48.5% of the calls
-    after the first compaction in self-aware, 42.3% in infer-mon). Newest first.
-    Fail open: any problem returns []."""
-    try:
-        size = os.path.getsize(transcript_path)
-        with open(transcript_path, "rb") as f:
-            if size > TAIL_BYTES:
-                f.seek(size - TAIL_BYTES)
-                f.readline()  # whatever the seek landed inside
-            blob = f.read()
-    except OSError:
-        return []
+def inspect_entries(blob):
+    """`Tool path` for every Read/Edit/Write tool_use in this block, in file order."""
     found = []
-    for raw in blob.decode("utf-8", "replace").splitlines():
-        raw = raw.strip()
-        if not raw:
+    for raw in blob.splitlines():
+        if b'"tool_use"' not in raw:  # prefilter on bytes: a fat tool_result never reaches json.loads
             continue
         try:
-            rec = json.loads(raw)
+            rec = json.loads(raw.decode("utf-8", "replace"))
         except ValueError:
             continue
         msg = rec.get("message") if isinstance(rec, dict) else None
@@ -61,15 +47,57 @@ def recent_lines(transcript_path):
             path = inp.get("file_path") if isinstance(inp, dict) else None
             if isinstance(path, str) and path.strip():
                 found.append("%s %s" % (b["name"], path.strip()))
+    return found
+
+
+def recent_lines(transcript_path):
+    """Up to RECENT_MAX most recent unique paths the session opened with Read/Edit/Write.
+
+    The summarizer keeps intent but loses coordinates; after a compact the model re-reads the
+    same files it had already inspected (measured 15.12 by scripts/metrics.py: 48.5% of the calls
+    after the first compaction in self-aware, 42.3% in infer-mon). Newest first.
+
+    The tail is read in CHUNK steps from the end and the walk stops as soon as RECENT_MAX unique
+    paths are found (never past TAIL_CAP). Measured 15.12 on real transcripts: at the moment of a
+    compaction the 15 newest inspected paths sit 1.2-8.7 MB back in infer-mon (median 4.3 MB) and
+    0.5-3.1 MB in self-aware (median 2.2 MB) - big tool_results crowd them out, so a fixed 256 KB
+    tail found 15/15 paths 0 times out of 70 compactions. The chunk walk is what makes the block
+    reach further without reading the whole file. Fail open: any problem returns []."""
+    try:
+        size = os.path.getsize(transcript_path)
+    except OSError:
+        return []
     out, seen = [], set()
-    for entry in reversed(found):
-        path = entry.split(" ", 1)[1]
-        if path in seen:
-            continue
-        seen.add(path)
-        out.append(entry)
-        if len(out) == RECENT_MAX:
-            break
+    try:
+        with open(transcript_path, "rb") as f:
+            pos, read_bytes, carry = size, 0, b""
+            while pos > 0 and read_bytes < TAIL_CAP and len(out) < RECENT_MAX:
+                step = min(CHUNK, pos, TAIL_CAP - read_bytes)
+                pos -= step
+                f.seek(pos)
+                # carry = the head of the line the previous (newer) chunk cut in half: it belongs here
+                blob = f.read(step) + carry
+                read_bytes += step
+                if pos == 0:
+                    parsed, carry = blob, b""
+                else:
+                    nl = blob.find(b"\n")
+                    if nl == -1:            # the whole chunk sits inside one line: nothing to parse yet
+                        carry = blob
+                        if len(carry) > TAIL_CAP:
+                            break
+                        continue
+                    parsed, carry = blob[nl + 1:], blob[:nl + 1]
+                for entry in reversed(inspect_entries(parsed)):
+                    path = entry.split(" ", 1)[1]
+                    if path in seen:
+                        continue
+                    seen.add(path)
+                    out.append(entry)
+                    if len(out) == RECENT_MAX:
+                        break
+    except OSError:
+        return []
     return out
 
 
@@ -86,10 +114,12 @@ def fit_recent(base, lines, cap):
             break                                  # whole lines only: a cut path is worse than none
         kept.append(line)
         used += 1 + len(line)
+    if not kept:
+        return base  # no room for even one path: a bare header would be a lie about the block
     omitted = len(lines) - len(kept)
     if omitted and used + 1 + len("[N more omitted]") <= cap:
         kept.append("[%d more omitted]" % omitted)
-    return body + ("\n" + "\n".join(kept) if kept else "")
+    return body + "\n" + "\n".join(kept)
 
 
 def main():

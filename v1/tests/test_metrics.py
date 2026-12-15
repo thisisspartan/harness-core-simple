@@ -36,6 +36,11 @@ def tool_result(ts, text, is_error=False):
                                                      "is_error": is_error}]})
 
 
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
 def compact(ts):
     return rec(ts, type="user", isCompactSummary=True, message={"role": "user", "content": "summary"})
 
@@ -249,6 +254,67 @@ class ReadOnlyCliTests(SyntheticBase):
             p = self.run_cli("--project", root)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("transcript: not given", p.stdout)
+
+
+def pair(ts, name, inp, text, is_error=False):
+    """tool_use + its tool_result, ids matched: --breakdown attributes a result to a tool."""
+    i = "t%s" % ts
+    use = rec(ts, type="assistant", message={"role": "assistant",
+                                             "content": [{"type": "tool_use", "name": name, "input": inp, "id": i}]})
+    res = rec(ts, type="user", message={"role": "user",
+                                        "content": [{"type": "tool_result", "tool_use_id": i, "content": text,
+                                                    "is_error": is_error}]})
+    return [use, res]
+
+
+class BreakdownTests(SyntheticBase):
+    def fixture(self):
+        calls = [
+            pair("2026-12-15T10:00:01.000Z", "Bash", {"command": "pytest -q"}, "Exit code 1\n2 failed", True),
+            pair("2026-12-15T10:00:02.000Z", "Bash", {"command": "make"}, "Exit code 2", True),
+            pair("2026-12-15T10:00:03.000Z", "Edit", {"file_path": "/p/gone.py"},
+                 "<tool_use_error>File does not exist.</tool_use_error>", True),
+            pair("2026-12-15T10:00:04.000Z", "Read", {"file_path": "/p/secret"}, "Permission denied", True),
+            pair("2026-12-15T10:00:05.000Z", "Bash", {"command": "cat big.log"}, "y" * 5000),
+            pair("2026-12-15T10:00:06.000Z", "Read", {"file_path": "/p/small"}, "short"),
+        ]
+        return self.transcript([r for pair_records in calls for r in pair_records])
+
+    def test_errors_are_grouped_by_tool_and_reason(self):
+        m = metrics.transcript_metrics(self.fixture(), breakdown=True)
+        self.assertEqual(m["errors_by_tool"], {"Bash": 2, "Edit": 1, "Read": 1})
+        reasons = {(e["tool"], e["reason"]): e["n"] for e in m["error_reasons"]}
+        self.assertEqual(reasons[("Bash", "non-zero exit")], 2)
+        self.assertEqual(reasons[("Edit", "file/path does not exist")], 1)
+        self.assertEqual(reasons[("Read", "permission denied")], 1)
+        self.assertLessEqual(len(m["error_reasons"]), 5)
+
+    def test_bytes_by_tool_and_big_results(self):
+        m = metrics.transcript_metrics(self.fixture(), breakdown=True)
+        self.assertEqual(m["bytes_by_tool"]["Bash"], 5000 + len("Exit code 1\n2 failed") + len("Exit code 2"))
+        self.assertEqual(m["results_over_4096"]["total"], 1)
+        self.assertEqual(m["results_over_4096"]["by_tool"], {"Bash": 1})
+        self.assertEqual(m["fattest_results"][0]["tool"], "Bash")
+        self.assertIn("cat big.log", m["fattest_results"][0]["label"])
+
+    def test_breakdown_is_off_by_default(self):
+        m = metrics.transcript_metrics(self.fixture())
+        for key in ("errors_by_tool", "error_reasons", "bytes_by_tool", "results_over_4096", "fattest_results"):
+            self.assertNotIn(key, m)
+
+    def test_cli_breakdown_prints_and_stays_read_only(self):
+        path = self.fixture()
+        before = digest(path)
+        p = self.run_cli("--project", os.path.dirname(ROOT), "--transcript", path, "--breakdown")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("-- breakdown (errors / bytes) --", p.stdout)
+        self.assertIn("errors_by_tool: Bash=2, Edit=1, Read=1", p.stdout)
+        self.assertIn("tool_results over 4096 B: 1 (Bash=1)", p.stdout)
+        self.assertEqual(before, digest(path))
+        j = self.run_cli("--project", os.path.dirname(ROOT), "--transcript", path, "--breakdown", "--json")
+        self.assertEqual(json.loads(j.stdout)["transcript"]["results_over_4096"]["total"], 1)
+        plain = self.run_cli("--project", os.path.dirname(ROOT), "--transcript", path)
+        self.assertNotIn("breakdown", plain.stdout)
 
 
 if __name__ == "__main__":

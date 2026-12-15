@@ -384,7 +384,7 @@ class StartTests(Base):
         out = self.call(START, {"session_id": "s1"},
                         env={"ANTHROPIC_MODEL": "qwen3.8-local", "CLAUDE_CODE_SUBAGENT_MODEL": "qwen3.8-local"})
         self.assertIn("# Harness kernel", out)                 # the kernel is rewritten, never dropped
-        self.assertIn("redirect it to .harness/out/<name>.log", out)
+        self.assertIn("`mkdir -p .harness/out` first, redirect it to .harness/out/<name>.log", out)
         self.assertIn("tail -n 60", out)
         self.assertIn("only for >400 lines", out)
         self.assertNotIn("(>~100 lines)", out)

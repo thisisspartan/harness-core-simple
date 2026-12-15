@@ -283,14 +283,52 @@ class PreCompactRecentTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_only_the_tail_is_read(self):
-        # the first path sits far outside the 256 KB tail: it must not appear
-        filler = json.dumps({"type": "user", "message": {"role": "user", "content": "x" * 5000}})
-        lines = [tu("Read", "/p/ancient.py")] + [filler] * 100 + [tu("Read", "/p/fresh.py")]
+        # the first path sits far outside the 2 MB tail budget: it must not appear
+        filler = json.dumps({"type": "user", "message": {"role": "user",
+                                                         "content": [{"type": "tool_result",
+                                                                      "tool_use_id": "t", "content": "x" * 5000}]}})
+        lines = [tu("Read", "/p/ancient.py")] + [filler] * 500 + [tu("Read", "/p/fresh.py")]
         path = self.transcript(lines)
-        self.assertGreater(os.path.getsize(path), 256 << 10)
+        self.assertGreater(os.path.getsize(path), 2 << 20)
         out = self.brief(path).stdout
         self.assertIn("/p/fresh.py", out)
         self.assertNotIn("/p/ancient.py", out)
+
+    def test_fat_tool_results_do_not_crowd_out_the_reads(self):
+        """The prefilter drops lines without `"tool_use"` before json.loads, so 1.5 MB of noise
+        between reads still leaves the reads reachable inside the budget."""
+        noise = json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "z" * 50000}]}})
+        lines = []
+        for i in range(30):
+            lines.append(tu("Read", "/p/r%02d.py" % i))
+            lines += [noise] * 1            # 50 KB of tool_result after every read
+        path = self.transcript(lines)
+        self.assertGreater(os.path.getsize(path), 1 << 20)
+        rows = self.brief(path).stdout.split("--- recently inspected", 1)[1].splitlines()[1:]
+        self.assertEqual(len(rows), 15)
+        self.assertEqual(rows[0], "Read /p/r29.py")
+        self.assertEqual(rows[-1], "Read /p/r15.py")
+
+    def test_walk_stops_once_15_paths_are_found(self):
+        """Early exit: 15 paths in the last megabyte mean the 8 MB before them are never parsed."""
+        filler = json.dumps({"type": "user", "message": {"role": "user", "content": "w" * 5000}})
+        lines = [tu("Read", "/p/ancient.py")] + [filler] * 2000 + [tu("Read", "/p/r%02d.py" % i) for i in range(20)]
+        path = self.transcript(lines)
+        self.assertGreater(os.path.getsize(path), 8 << 20)
+        rows = self.brief(path).stdout.split("--- recently inspected", 1)[1].splitlines()[1:]
+        self.assertEqual(len(rows), 15)
+        self.assertEqual(rows[0], "Read /p/r19.py")
+        self.assertNotIn("/p/ancient.py", self.brief(path).stdout)
+
+    def test_no_bare_header_when_the_cap_leaves_no_room(self):
+        os.makedirs(os.path.join(self.tmp, ".harness"))
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("T" * 3000)
+        long = "/p/" + ("d" * 1500) + ".py"
+        out = self.brief(self.transcript([tu("Read", long)])).stdout
+        self.assertLessEqual(len(out), 4000)
+        self.assertNotIn("--- recently inspected", out)  # a header with no path under it is a lie
 
     def test_cap_is_respected_and_lines_stay_whole(self):
         os.makedirs(os.path.join(self.tmp, ".harness"))
