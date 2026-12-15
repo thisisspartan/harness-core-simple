@@ -10,15 +10,12 @@ Every blocked call is logged to .harness/state/guard.jsonl in projects that have
 import hashlib, json, os, re, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lib import log_guard  # noqa: E402
+from lib import log_guard, loop_same_n  # noqa: E402
 
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 
-try:  # a non-numeric env must not kill the hook (fail-open to the default)
-    SAME_N = max(2, int(os.environ.get("HARNESS_LOOP_SAME_N", "8")))
-except ValueError:
-    SAME_N = 8  # default 8; settings example sets 3
+SAME_N = loop_same_n()  # a non-numeric env must not kill the hook (fail-open to the default)
 PAIR_CYCLES = 3  # A,B,A,B,A,B — and the same for periods 3 and 4
 PERIODS = (2, 3, 4)
 CAP = max(SAME_N, PAIR_CYCLES * max(PERIODS))  # history long enough for either window

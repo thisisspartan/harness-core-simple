@@ -365,6 +365,47 @@ class StartTests(Base):
             self.assertNotIn("branch=no-git", out)
 
 
+    def test_state_prints_plugin_root_and_loop_same_n(self):
+        out = self.start()
+        self.assertIn("plugin_root=%s" % ROOT, out)  # start.py lives in <ROOT>/scripts: the plugin dir is <ROOT>
+        self.assertIn("loop_same_n=8", out)  # clean_env strips HARNESS_LOOP_SAME_N: the default must show
+
+    def test_state_loop_same_n_follows_the_env_the_guard_uses(self):
+        out = self.call(START, {"session_id": "s1"}, env={"HARNESS_LOOP_SAME_N": "3"})
+        self.assertIn("loop_same_n=3", out)
+
+    def test_digest_clause_is_the_untouched_template_one_by_default(self):
+        out = self.start()
+        self.assertIn("delegate noisy output (>~100 lines) to `harness-core:digest`", out)
+        self.assertIn("digest rule: subagent", out)
+
+    def test_same_model_subagent_switches_the_kernel_to_the_disk_rule(self):
+        """A digest subagent on one local GPU runs the same model and pays for a second full prompt."""
+        out = self.call(START, {"session_id": "s1"},
+                        env={"ANTHROPIC_MODEL": "qwen3.8-local", "CLAUDE_CODE_SUBAGENT_MODEL": "qwen3.8-local"})
+        self.assertIn("# Harness kernel", out)                 # the kernel is rewritten, never dropped
+        self.assertIn("redirect it to .harness/out/<name>.log", out)
+        self.assertIn("tail -n 60", out)
+        self.assertIn("only for >400 lines", out)
+        self.assertNotIn("(>~100 lines)", out)
+        self.assertIn("digest rule: local disk", out)
+
+    def test_local_single_gpu_flag_alone_switches_the_rule(self):
+        out = self.call(START, {"session_id": "s1"}, env={"HARNESS_LOCAL_SINGLE_GPU": "1"})
+        self.assertIn("digest rule: local disk", out)
+        self.assertNotIn("(>~100 lines)", out)
+
+    def test_different_models_keep_the_subagent_rule(self):
+        out = self.call(START, {"session_id": "s1"},
+                        env={"ANTHROPIC_MODEL": "big-model", "CLAUDE_CODE_SUBAGENT_MODEL": "small-model"})
+        self.assertIn("digest rule: subagent", out)
+        self.assertIn("(>~100 lines)", out)
+
+    def test_env_var_present_only_on_one_side_keeps_the_subagent_rule(self):
+        out = self.call(START, {"session_id": "s1"}, env={"ANTHROPIC_MODEL": "qwen3.8-local"})
+        self.assertIn("digest rule: subagent", out)
+
+
 GUARD = os.path.join(ROOT, "scripts", "loop_guard.py")
 
 

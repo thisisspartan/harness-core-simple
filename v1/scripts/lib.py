@@ -12,6 +12,18 @@ def project_root(payload):
     return os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd") or os.getcwd()
 
 
+SAME_N_DEFAULT = 8  # settings examples set 3 for the local Strata profile
+
+
+def loop_same_n():
+    """HARNESS_LOOP_SAME_N, fail-open to the default: loop_guard.py blocks at this many identical
+    calls, and start.py prints the same value, so both must read it the same way."""
+    try:
+        return max(2, int(os.environ.get("HARNESS_LOOP_SAME_N", str(SAME_N_DEFAULT))))
+    except ValueError:
+        return SAME_N_DEFAULT
+
+
 def git(root, *args):
     try:
         r = subprocess.run(["git", "-C", root, *args], capture_output=True, timeout=10)
