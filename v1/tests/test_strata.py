@@ -256,9 +256,10 @@ class HarnessInitSkillContractTest(unittest.TestCase):
 
 class HooksContractTest(unittest.TestCase):
     """hooks.json <-> v1/scripts contract: valid JSON, every referenced script exists,
-    no orphan hook scripts in scripts/ (lib.py is a library, stopdiag.py is run by the skill)."""
+    no orphan hook scripts in scripts/ (lib.py is a library, stopdiag.py is run by the skill,
+    metrics.py is an operator-facing read-only reporter, never registered as a hook)."""
 
-    NOT_A_HOOK = {"lib.py", "stopdiag.py"}
+    NOT_A_HOOK = {"lib.py", "stopdiag.py", "metrics.py"}
 
     def test_contract(self):
         hooks_path = os.path.join(HERE, "..", "hooks", "hooks.json")
@@ -279,6 +280,10 @@ class HooksContractTest(unittest.TestCase):
                             self.assertTrue(os.path.isfile(os.path.join(SCRIPTS, name)),
                                             f"{event} references missing {name}.py")
         self.assertEqual(referenced, {"start.py", "gate.py", "loop_guard.py", "precompact.py"})
+        # metrics.py must stay out of the hooks: it is a reporter the operator runs by hand,
+        # a hook would make it write cost/state reads into every session's hot path
+        with open(hooks_path, encoding="utf-8") as f:
+            self.assertNotIn("metrics.py", f.read())
         on_disk = {f for f in os.listdir(SCRIPTS)
                    if f.endswith(".py") and f not in self.NOT_A_HOOK and not f.startswith("test_")}
         self.assertEqual(on_disk - referenced, set(), f"orphan hook scripts: {on_disk - referenced}")
