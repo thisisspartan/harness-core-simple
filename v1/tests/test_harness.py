@@ -1363,5 +1363,35 @@ class RotationTests(Base):
         self.assertEqual(len(lines), 2000)
         self.assertEqual(json.loads(lines[-1])["session_id"], "rot1")
 
+class TreeIdFingerprintTests(Base):
+    """tree_id() must notice a content change when both size and mtime_ns are preserved (cp -p,
+    archive extraction, os.utime(ns=)): a cached PASS must never cover an edited tree."""
+
+    def _same_size_same_mtime_edit(self, rel, new_text):
+        path = os.path.join(self.root, rel)
+        old = os.stat(path)
+        assert len(new_text.encode()) == old.st_size  # a same-size edit is the hole's trigger
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        after = os.stat(path)
+        assert after.st_size == old.st_size and after.st_mtime_ns == old.st_mtime_ns
+
+    def test_tree_id_changes_on_content_at_identical_size_and_mtime(self):
+        from lib import tree_id
+        t1 = tree_id(self.root)
+        self._same_size_same_mtime_edit("a.txt", "2")
+        self.assertNotEqual(tree_id(self.root), t1)
+
+    def test_gate_reruns_verify_after_such_edit(self):
+        self.verify("exit 0")
+        self.start()
+        self.write("a.txt", "2")  # normal edit: gate runs verify once and caches the tree
+        self.assertIsNone(self.gate())
+        self.assertEqual(self.runs(), 1)
+        self._same_size_same_mtime_edit("a.txt", "3")  # bytes changed, size+mtime_ns restored
+        self.assertIsNone(self.gate())  # the old PASS must not be reusable
+        self.assertEqual(self.runs(), 2)
+
 if __name__ == "__main__":
     unittest.main()

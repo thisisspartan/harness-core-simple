@@ -34,7 +34,8 @@ def git(root, *args):
 
 def tree_id(root):
     """Cheap identity of the working tree, used ONLY to skip a redundant run.
-    Hashes HEAD commit + changed tracked/untracked files (by mode+size+mtime, no diff generated);
+    Hashes HEAD commit + changed tracked/untracked files (mode+size+mtime_ns plus a SHA-256 of the
+    content, no diff generated);
     submodules are fingerprinted recursively. .harness/ is excluded. None = not a git repo."""
     if git(root, "rev-parse", "--git-dir") is None:
         return None
@@ -54,9 +55,22 @@ def tree_id(root):
             continue
         try:
             st = os.lstat(path)
-            h.update(f + b"\0%d:%d:%d\0" % (st.st_mode, st.st_size, st.st_mtime_ns))
         except OSError:
             h.update(f + b"\0gone\0")
+            continue
+        meta = b"%d:%d:%d" % (st.st_mode, st.st_size, st.st_mtime_ns)
+        # mode+size+mtime_ns is NOT a content fingerprint: cp -p, archive extraction and os.utime(ns=)
+        # can keep both while the bytes change, so the content is hashed too (chunked: only the files
+        # the diff lists). An unreadable file falls back to metadata-only: tree_id stays a usable key.
+        try:
+            ch = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 16), b""):
+                    ch.update(chunk)
+            meta += b":" + ch.hexdigest().encode()
+        except OSError:
+            meta += b":unreadable"
+        h.update(f + b"\0" + meta + b"\0")
     return h.hexdigest()
 
 

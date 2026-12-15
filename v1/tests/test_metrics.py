@@ -127,6 +127,45 @@ class TranscriptCountersTests(SyntheticBase):
         self.assertEqual(m["tool_calls"], 0)
 
 
+class ReadEconomyTests(SyntheticBase):
+    """16.12 stage B: per-path repeats, range overlap, post-compact repeats, allow-large usage.
+    duplicate_reads keeps its old meaning (identical full tool_input) — asserted here too."""
+
+    def call(self, ts, inp, result):
+        return [rec(ts, type="assistant", message={"role": "assistant",
+                    "content": [{"type": "tool_use", "name": "Read", "input": inp, "id": "u" + ts}]}),
+                rec(ts[:-6] + "01Z", type="user", message={"role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "u" + ts, "content": result}]})]
+
+    def test_overlap_and_re_read_bytes(self):
+        path = self.transcript(
+            self.call("2026-12-15T10:00:00Z", {"file_path": "a.py"}, "x" * 100) +
+            self.call("2026-12-15T10:01:00Z", {"file_path": "a.py", "offset": 10, "limit": 5},
+                      "y" * 50) +                                    # 5 of 5 requested lines overlap
+            self.call("2026-12-15T10:02:00Z", {"file_path": "a.py", "offset": 3000, "limit": 10},
+                      "z" * 20))                                     # no overlap with [1..2000]
+        m = metrics.transcript_metrics(path)
+        self.assertEqual(m["read_path_repeats"], 2)
+        self.assertEqual(m["read_overlap_lines"], 5)
+        self.assertEqual(m["re_read_bytes_est"], 50 * 5 // 5)
+        self.assertEqual(m["post_compact_read_repeats"], 0)
+
+    def test_post_compact_repeats_allow_large_and_cap_hits(self):
+        path = self.transcript(
+            self.call("2026-12-15T10:00:00Z", {"file_path": "a.py"}, "x" * 10) +
+            [compact("2026-12-15T10:30:00Z")] +
+            self.call("2026-12-15T10:31:00Z", {"file_path": "a.py"}, "x" * 10) +   # repeat after compact
+            self.call("2026-12-15T10:32:00Z", {"file_path": "c.py", "allow_large": True}, "big") +
+            self.call("2026-12-15T10:33:00Z", {"file_path": "d.py"},
+                      "File content (3402 tokens) exceeds maximum allowed tokens (2500)."))
+        m = metrics.transcript_metrics(path)
+        self.assertEqual(m["read_path_repeats"], 1)
+        self.assertEqual(m["post_compact_read_repeats"], 1)
+        self.assertEqual(m["allow_large_reads"], 1)
+        self.assertEqual(m["read_cap_hits"], 1)
+        self.assertEqual(m["duplicate_reads"], 1)  # old semantics intact: the two identical a.py calls
+
+
 class ProjectObserverTests(SyntheticBase):
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()

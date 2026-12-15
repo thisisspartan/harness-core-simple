@@ -11,6 +11,8 @@ happened". A transcript and a state dir are two different epochs and are never m
 Counters:
   tool_calls / tool_result_bytes / is_error / cant_open / duplicate_reads / compactions /
   post_compact_15m_share   <- transcript
+  read economy (16.12): read_path_repeats (same file, any offset) / read_overlap_lines /
+  re_read_bytes_est / post_compact_read_repeats / allow_large_reads / read_cap_hits <- transcript
   verify, guard, blocks, gave_up, verify_secs, stop_payload decisions <- .harness/state
 """
 import argparse
@@ -25,6 +27,8 @@ import sys
 READ_TOOLS = ("Read",)
 ORIENT_TOOLS = ("Read", "Bash", "Glob", "Grep")
 CANT_OPEN = "can't open file"
+READ_CAP = "exceeds maximum allowed tokens"  # Read refused a file at the token cap
+DEFAULT_READ_LIMIT = 2000  # Read's line limit when `limit` is absent
 # a real deny names the tool concretely ("... blocked Bash (3 identical calls...)"); source/discussion
 # mentions carry "{name}"/"%s" placeholders and must not inflate the count (measured 16.12 on infer-mon)
 GUARD_RE = re.compile(r"Loop guard (?:blocked|stopped) [A-Za-z_][A-Za-z0-9_]* \(")
@@ -137,12 +141,46 @@ def error_class(text):
     return first[:70] or "<empty>"
 
 
+def read_economy(reads, read_sizes, first_compact):
+    """Per-path repeat reads (offset-insensitive) and the re-fetched content estimate.
+    Read ranges are line windows (offset or 1, limit or DEFAULT_READ_LIMIT); a repeat counts
+    result_bytes x (overlapping requested lines / requested lines). allow_large reads have an
+    unknown range and enter the accounting as DEFAULT_READ_LIMIT lines. post_compact_repeats
+    counts repeats whose call landed at or after the FIRST compaction."""
+    repeats = overlap_lines = post_compact = est_bytes = 0
+    for entries in reads.values():
+        merged = []
+        for i, (dt, inp, uid) in enumerate(entries):
+            lo = inp.get("offset") or 1
+            length = inp.get("limit") or DEFAULT_READ_LIMIT
+            hi = lo + length - 1
+            if i > 0:
+                ov = sum(max(0, min(hi, m[1]) - max(lo, m[0]) + 1) for m in merged)
+                repeats += 1
+                overlap_lines += ov
+                est_bytes += read_sizes.get(uid, 0) * ov // max(length, 1)
+                if first_compact and dt and dt >= first_compact:
+                    post_compact += 1
+            out = []
+            for l, h in sorted(merged + [[lo, hi]]):
+                if out and l <= out[-1][1] + 1:
+                    out[-1][1] = max(out[-1][1], h)
+                else:
+                    out.append([l, h])
+            merged = out
+    return {"repeats": repeats, "overlap_lines": overlap_lines,
+            "re_read_bytes_est": est_bytes, "post_compact_repeats": post_compact}
+
+
 def transcript_metrics(path, breakdown=False):
     """One pass over a session transcript. No file is modified."""
     m = {"transcript": path}
     records = bad = 0
     tools = collections.Counter()
     read_keys = collections.Counter()
+    reads = collections.defaultdict(list)  # file_path -> [(dt, input, tool_use_id)], call order
+    read_sizes = {}                        # tool_use_id -> bytes of its Read result
+    allow_large = read_cap_hits = 0
     result_count = result_bytes = errors = cant_open = 0
     tool_ts = []          # (dt, tool_name) for the post-compact window
     compacts = []         # dt of every compaction marker
@@ -179,7 +217,11 @@ def transcript_metrics(path, breakdown=False):
                     tool_ts.append((dt, name))
                 calls[b.get("id")] = (name, tool_label(b.get("input")))
                 if name in READ_TOOLS:
-                    read_keys[json.dumps(b.get("input"), sort_keys=True, ensure_ascii=False)] += 1
+                    rinp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                    read_keys[json.dumps(rinp, sort_keys=True, ensure_ascii=False)] += 1
+                    reads[rinp.get("file_path") or rinp.get("path") or "?"].append((dt, rinp, b.get("id")))
+                    if rinp.get("allow_large"):
+                        allow_large += 1
             elif b.get("type") == "tool_result":
                 result_count += 1
                 text = block_text(b.get("content"))
@@ -195,6 +237,10 @@ def transcript_metrics(path, breakdown=False):
                         guard_ids.add(gid)
                         guard_blocked += 1
                 name, label = calls.get(b.get("tool_use_id"), ("?", ""))
+                if name in READ_TOOLS:
+                    read_sizes[b.get("tool_use_id")] = size
+                if READ_CAP in text:
+                    read_cap_hits += 1
                 if size > FAT_BYTES:
                     big_results[name] += 1
                     if breakdown:
@@ -207,7 +253,8 @@ def transcript_metrics(path, breakdown=False):
                         err_by_tool[name] += 1
                         err_reasons[(name, error_class(text))] += 1
     total_tools = sum(tools.values())
-    dup_reads = sum(c - 1 for c in read_keys.values() if c > 1)
+    dup_reads = sum(c - 1 for c in read_keys.values() if c > 1)  # unchanged: identical full tool_input
+    econ = read_economy(reads, read_sizes, min(compacts) if compacts else None)
     m.update({
         "records": records,
         "parse_errors": bad,
@@ -221,6 +268,12 @@ def transcript_metrics(path, breakdown=False):
         "duplicate_reads": dup_reads,
         "unique_read_targets": len(read_keys),
         "read_calls": sum(read_keys.values()),
+        "read_path_repeats": econ["repeats"],
+        "read_overlap_lines": econ["overlap_lines"],
+        "re_read_bytes_est": econ["re_read_bytes_est"],
+        "post_compact_read_repeats": econ["post_compact_repeats"],
+        "allow_large_reads": allow_large,
+        "read_cap_hits": read_cap_hits,
         "compactions": len(compacts),
         "guard_stderr": guard_blocked,
         "results_over_4096": {"total": sum(big_results.values()),
@@ -357,6 +410,10 @@ def report(root, transcript, breakdown=False):
             "is_error=%d (%.1f%% of tool_results)  can't_open_file=%d" % (tm["is_error"], tm["is_error_share"], tm["cant_open"]),
             "duplicate_reads=%d of %d Read calls (%d unique targets)" % (
                 tm["duplicate_reads"], tm["read_calls"], tm["unique_read_targets"]),
+            "read_path_repeats=%d  overlap_lines=%d  re_read_bytes_est=%d  "
+            "post_compact_read_repeats=%d  allow_large_reads=%d  read_cap_hits=%d" % (
+                tm["read_path_repeats"], tm["read_overlap_lines"], tm["re_read_bytes_est"],
+                tm["post_compact_read_repeats"], tm["allow_large_reads"], tm["read_cap_hits"]),
             "compactions=%d  post_compact_15m_share=%.1f%% (%d of %d calls after the first compaction)" % (
                 tm["compactions"], tm["post_compact_15m_share"], tm["post_compact_15m_calls"],
                 tm["calls_after_first_compaction"]),
