@@ -315,7 +315,8 @@ def project_metrics(root):
             with open(state_file, encoding="utf-8") as f:
                 st = json.load(f)
             m["state_session_keys"] = len(st.get("base") or {})
-            m["state_open_fails"] = len(st.get("fails") or {})
+            m["state_open_fails"] = len(st.get("fails") or {})          # verify runs that failed
+            m["state_open_det_fails"] = len(st.get("det_fails") or {})  # no-Oracle detector that gave up
         except (OSError, ValueError):
             m["state_parse_error"] = True
     return m
@@ -389,7 +390,8 @@ def report(root, transcript, breakdown=False):
         "gate_errors=%d  stopfailure_records=%d%s" % (
             pm["gate_errors"], pm["stopfailure_records"],
             "  [legacy: stopfail.py removed 14.12]" if pm.get("stopfailure_legacy") else ""),
-        "state: session_keys=%s open_fails=%s" % (pm.get("state_session_keys", "-"), pm.get("state_open_fails", "-")),
+        "state: session_keys=%s open_fails=%s open_det_fails=%s" % (
+            pm.get("state_session_keys", "-"), pm.get("state_open_fails", "-"), pm.get("state_open_det_fails", "-")),
     ]
     if "verify_secs" in pm:
         lines.append("verify_secs: %s" % pm["verify_secs"])

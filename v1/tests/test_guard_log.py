@@ -33,7 +33,8 @@ def read_guard(project):
     p = os.path.join(project, ".harness", "state", "guard.jsonl")
     if not os.path.isfile(p):
         return None
-    return [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()]
+    with open(p, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
 
 
 class GuardLogTest(unittest.TestCase):

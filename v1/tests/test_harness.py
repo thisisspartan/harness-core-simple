@@ -312,13 +312,16 @@ class GateTests(Base):
     def test_fails_map_is_pruned_to_50(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         import lib
-        st = {"base": {}, "fails": {"s%d" % i: 1 for i in range(60)}}
+        st = {"base": {}, "fails": {"s%d" % i: 1 for i in range(60)},
+              "det_fails": {"s%d" % i: 1 for i in range(60)},
+              "base_verify": {"s%d" % i: "h%d" % i for i in range(60)}}
         lib.save_state(self.root, st)
         with open(os.path.join(self.root, ".harness/state/gate.json")) as f:
             saved = json.load(f)
-        self.assertEqual(len(saved["fails"]), 50)
-        self.assertIn("s59", saved["fails"])
-        self.assertNotIn("s0", saved["fails"])
+        for key in ("fails", "det_fails", "base_verify"):  # every per-session map is capped, not just `fails`
+            self.assertEqual(len(saved[key]), 50, key)
+            self.assertIn("s59", saved[key], key)
+            self.assertNotIn("s0", saved[key], key)
 
     def test_state_under_the_limit_is_never_trimmed(self):
         """The trim fires at 50, not at 5: 12 recorded sessions must survive save_state intact."""
@@ -511,7 +514,9 @@ class LoopGuardTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def call(self, payload, sess="s1", agent="main", raw=None):
-        payload = dict(payload, session_id=sess, agent_id=agent)
+        # cwd must be the tmp dir: project_root() falls back to os.getcwd(), and without cwd the
+        # hook logs deny/stop lines into the REAL project's .harness/state/guard.jsonl (measured 15.12)
+        payload = dict(payload, session_id=sess, agent_id=agent, cwd=self.tmp.name)
         stdin = raw if raw is not None else json.dumps(payload)
         env = clean_env(TMPDIR=self.tmp.name)
         r = subprocess.run([sys.executable, GUARD], input=stdin,
@@ -566,19 +571,236 @@ class LoopGuardTests(unittest.TestCase):
         self.assertEqual(0, r.returncode)
 
 
+class BashCatTests(unittest.TestCase):
+    """bash_cat: a bare `cat` of a big file puts the whole file into context (kernel says use Read
+    with offset/limit, or `tail -n 60` of a file already redirected to disk)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        with open(os.path.join(self.root, "big.py"), "w") as f:
+            f.write("x = 1\n" * 2000)                      # 12000 B > FAT_FILE
+        with open(os.path.join(self.root, "small.py"), "w") as f:
+            f.write("x = 1\n" * 20)                        # 120 B
+        with open(os.path.join(self.root, "exact.py"), "wb") as f:
+            f.write(b"a" * 4096)                           # exactly the threshold: allowed
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def call(self, cmd, sess="cat", env=None):
+        payload = {"session_id": sess, "agent_id": "main", "tool_name": "Bash",
+                   "tool_input": {"command": cmd}, "cwd": self.root}
+        r = subprocess.run([sys.executable, GUARD], input=json.dumps(payload), capture_output=True,
+                           text=True, env=clean_env(TMPDIR=self.tmp.name, **(env or {})))
+        return r.returncode, r.stderr, r.stdout
+
+    def test_bare_cat_of_big_file_blocked(self):
+        code, err, out = self.call("cat big.py")
+        self.assertEqual(2, code)
+        self.assertIn("bash_cat", err)
+        self.assertIn("12000 B", err)
+        self.assertEqual("", out)
+
+    def test_threshold_is_exclusive(self):
+        self.assertEqual(0, self.call("cat exact.py")[0])
+        with open(os.path.join(self.root, "over.py"), "wb") as f:
+            f.write(b"a" * 4097)
+        self.assertEqual(2, self.call("cat over.py")[0])
+
+    def test_bounded_redirected_and_unparseable_forms_allowed(self):
+        for cmd in ("cat small.py", "cat big.py | rg x", "cat big.py > out.txt", "tail -n 60 big.py",
+                    "head -n 20 big.py", "head big.py", "cat nothere.py", "cat .",
+                    "cat <<EOF\n%s\nEOF" % ("z" * 5000), "echo $(cat big.py)", "python3 -c 'print(1)'",
+                    "rg pattern big.py", "cat *.py"):
+            self.assertEqual(0, self.call(cmd, sess="ok-%d" % len(cmd))[0], cmd)
+
+    def test_unbounded_head_tail_of_a_big_file_blocked(self):
+        # HEAD_TAIL_MAX 150: `tail -n 60` is what the kernel prescribes, 400 lines of a 12 KB file is not
+        self.assertEqual(2, self.call("tail -n 400 big.py")[0])
+        self.assertEqual(2, self.call("head -n 151 big.py")[0])
+        self.assertEqual(0, self.call("tail -n 150 big.py")[0])
+
+    def test_abs_path_and_search_split_are_judged(self):
+        self.assertEqual(2, self.call("cat %s/big.py" % self.root)[0])
+        self.assertEqual(2, self.call("cd sub || cat big.py")[0])
+
+    def test_three_fat_cats_stop_the_session(self):
+        for i in (1, 2):
+            code, err, out = self.call("cat big.py")
+            self.assertEqual(2, code)
+            self.assertIn("block %d/3" % i, err)
+        code, err, out = self.call("cat big.py")
+        self.assertEqual(0, code)
+        self.assertIn('"continue": false', out)
+        self.assertIn("3 consecutive blocked calls", out)
+
+    def test_allowed_call_resets_the_counter(self):
+        self.assertEqual(2, self.call("cat big.py")[0])
+        self.assertEqual(0, self.call("ls")[0])
+        self.assertIn("block 1/3", self.call("cat big.py")[1])
+
+    def test_guard_off_allows_fat_cat(self):
+        self.assertEqual(0, self.call("cat big.py", env={"HARNESS_GATE": "0"})[0])
+
+
+class VerifyIdentityTests(Base):
+    """tree_id() deliberately ignores .harness/, so the gate must also key on the verify script's own hash:
+    a verify created or edited mid-session must run again, while task.md edits stay invisible."""
+
+    def test_verify_created_mid_session_runs(self):
+        self.start()                      # SessionStart with no .harness/verify yet
+        startup_tree = self.base()
+        self.verify("exit 0")             # only .harness/ changed: tree_id() says 'nothing changed'
+        self.assertIsNone(self.gate())    # verify passed
+        self.assertEqual(self.runs(), 1)  # it really ran — a cached tree match must not skip a new script
+        self.assertEqual(self.base(), startup_tree)
+
+    def test_verify_edited_mid_session_reruns(self):
+        self.verify("exit 0")
+        self.start()
+        self.write("a.txt", "2")
+        self.assertIsNone(self.gate())
+        self.assertEqual(self.runs(), 1)
+        self.verify("echo CHANGED; exit 1")  # the tree is byte-identical for tree_id()
+        r = self.gate()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("CHANGED", r["reason"])
+        self.assertEqual(self.runs(), 2)
+
+    def test_task_md_only_change_is_still_ignored(self):
+        self.verify("exit 0")
+        self.start()
+        self.write("a.txt", "2")
+        self.gate()
+        runs = self.runs()
+        self.write(".harness/task.md", "progress")
+        self.assertIsNone(self.gate())
+        self.assertEqual(self.runs(), runs)
+
+    def test_verify_gave_up_records_its_own_hash(self):
+        """A give-up caches the tree AND the script that failed: editing only .harness/verify must re-open it."""
+        self.verify("exit 1")
+        self.start()
+        self.write("a.txt", "2")
+        with open(os.path.join(self.root, ".harness", "state", "gate.json")) as f:
+            st = json.load(f)
+        st.pop("base_verify", None)  # simulate a session that started before this key existed
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump(st, f)
+        for _ in range(MAX_BLOCKS):
+            self.assertEqual(self.gate()["decision"], "block")
+        self.assertIn("gave up", self.gate()["systemMessage"])
+        runs = self.runs()
+        self.verify("echo REOPENED; exit 1")  # tree_id() unchanged
+        r = self.gate()
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("REOPENED", r["reason"])
+        self.assertIn("attempt 1/%d" % MAX_BLOCKS, r["reason"])
+        self.assertEqual(self.runs(), runs + 1)
+
+    def test_base_verify_recorded_at_session_start(self):
+        self.verify("exit 0")
+        self.start()
+        with open(os.path.join(self.root, ".harness", "state", "gate.json")) as f:
+            st = json.load(f)
+        self.assertIn("s1", st["base_verify"])
+        self.assertEqual(st["base_verify"]["s1"], gate.file_sha1(os.path.join(self.root, ".harness", "verify")))
+
+
+class CounterSplitTests(Base):
+    """`fails` (verify) and `det_fails` (detectors) are separate MAX_BLOCKS budgets: cosmetic lead-in
+    blocks must not switch the Oracle off for the rest of the session."""
+
+    def state(self):
+        with open(os.path.join(self.root, ".harness", "state", "gate.json")) as f:
+            return json.load(f)
+
+    def stop(self, msg=None):
+        payload = {"session_id": "s1"}
+        if msg is not None:
+            payload["last_assistant_message"] = msg
+        out = self.call(GATE, payload)
+        return json.loads(out) if out.strip() else None
+
+    def test_two_detector_blocks_leave_the_verify_budget_intact(self):
+        self.verify("exit 1")
+        self.start()
+        self.write("a.txt", "2")
+        for i in (1, 2):
+            r = self.stop("Сейчас проверю:")
+            self.assertEqual(r["decision"], "block")
+            self.assertIn("attempt %d/%d" % (i, MAX_BLOCKS), r["reason"])
+        r = self.stop()  # a clean stop: verify runs with a fresh budget
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("exited 1", r["reason"])
+        self.assertIn("attempt 1/%d" % MAX_BLOCKS, r["reason"])
+        st = self.state()
+        self.assertEqual(st.get("det_fails", {}).get("s1"), 2)
+        self.assertEqual(st.get("fails", {}).get("s1"), 1)
+        self.assertEqual(self.runs(), 1)  # the detector blocks never ran verify
+
+    def test_detector_gave_up_falls_through_to_verify(self):
+        """Since 15.12 a detector GAVE_UP does not switch the Oracle off: verify runs on the same stop
+        and, if it fails, the stop is blocked by verify's own fresh budget."""
+        self.verify("exit 1")
+        self.start()
+        self.write("a.txt", "2")
+        for _ in range(MAX_BLOCKS):
+            self.assertEqual(self.stop("Сейчас проверю:")["decision"], "block")
+        r = self.stop("Сейчас проверю:")  # the 4th: detectors gave up -> verify runs and fails
+        self.assertEqual(r["decision"], "block")
+        self.assertIn("exited 1", r["reason"])
+        self.assertIn("attempt 1/%d" % MAX_BLOCKS, r["reason"])
+        self.assertEqual(self.runs(), 1)  # verify was executed on the give-up stop
+        self.assertNotIn("s1", self.state().get("det_fails", {}))
+        self.assertEqual(self.state().get("fails", {}).get("s1"), 1)
+
+    def test_pass_hit_clears_stale_counters(self):
+        """clear_fails path (pass_hit, no verify re-run): stale per-kind counters must be dropped."""
+        self.verify("exit 0")
+        self.start()
+        self.write("a.txt", "2")  # dirty: the first stop really runs verify and records `pass`
+        self.assertIsNone(self.stop())
+        st = self.state()
+        st["fails"] = {"s1": 1}
+        st["det_fails"] = {"s1": 2}
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump(st, f)
+        runs = self.runs()
+        self.assertIsNone(self.stop())  # same tree: verify skipped, counters must clear anyway
+        st = self.state()
+        self.assertNotIn("s1", st.get("fails", {}))
+        self.assertNotIn("s1", st.get("det_fails", {}))
+        self.assertEqual(self.runs(), runs)
+
+    def test_allowed_stop_clears_both_counters(self):
+        self.verify("exit 0")
+        self.start()
+        self.write("a.txt", "2")
+        self.assertEqual(self.stop("Сейчас проверю:")["decision"], "block")
+        self.assertIsNone(self.stop())
+        st = self.state()
+        self.assertNotIn("s1", st.get("det_fails", {}))
+        self.assertNotIn("s1", st.get("fails", {}))
+
+
 class GaveUpSingleJsonTests(Base):
-    """After a detector GAVE_UP the gate prints exactly one JSON object and does not fall through to verify."""
+    """After a detector GAVE_UP the gate prints exactly one JSON object per stop; since 15.12 the stop
+    still goes through guard 3, and the give-up notice is merged into the single systemMessage."""
 
     def test_gave_up_prints_one_json_and_no_res_field(self):
         os.makedirs(os.path.join(self.root, ".harness", "state"))
         with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
-            json.dump({"fails": {"s1": 3}}, f)
+            json.dump({"det_fails": {"s1": 3}}, f)  # the detector's own counter, not verify's
         p = self.write(".harness/verify", "#!/usr/bin/env bash\nexit 1\n")  # not executable: used to add a 2nd JSON
         os.chmod(p, 0o644)
         out = self.call(GATE, {"session_id": "s1", "last_assistant_message": "Сейчас проверю:"})
         lines = [ln for ln in out.splitlines() if ln.strip()]
         self.assertEqual(len(lines), 1, out)
-        self.assertIn("gave up", json.loads(lines[0])["systemMessage"])
+        msg = json.loads(lines[0])["systemMessage"]
+        self.assertIn("gave up", msg)
+        self.assertEqual(msg.count("gave up"), 1, "the give-up notice must not be duplicated")
         with open(os.path.join(self.root, ".harness", "state", "gate.jsonl")) as f:
             rec = json.loads(f.read().splitlines()[-1])
         self.assertEqual(rec["result"], "GAVE_UP")
@@ -589,6 +811,24 @@ class GaveUpSingleJsonTests(Base):
         with open(os.path.join(self.root, ".harness", "state", "gate.json")) as f:
             return json.load(f)
 
+    def test_detector_gave_up_verify_pass_is_one_merged_json(self):
+        """Detector GAVE_UP + verify PASS on the same stop: one systemMessage, both results in gate.jsonl."""
+        self.verify("exit 0")
+        self.start()
+        self.write("a.txt", "2")
+        with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
+            json.dump({"det_fails": {"s1": MAX_BLOCKS}}, f)
+        out = self.call(GATE, {"session_id": "s1", "last_assistant_message": "Сейчас проверю:"})
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1, out)
+        msg = json.loads(lines[0])["systemMessage"]
+        self.assertIn("gave up", msg)
+        self.assertEqual(msg.count("gave up"), 1, "the give-up notice must not be duplicated")
+        self.assertIn("verify PASS", msg)
+        with open(os.path.join(self.root, ".harness", "state", "gate.jsonl")) as f:
+            recs = [json.loads(ln) for ln in f.read().splitlines()]
+        self.assertEqual([r["result"] for r in recs[-2:]], ["GAVE_UP", "PASS"])
+
     def test_detector_gave_up_leaves_base_untouched(self):
         """A detector give-up must not record the `base` tree: guard 3 skips verify when tree == base[sess],
         so writing it there would mark an unchecked tree as settled for the rest of the session."""
@@ -597,15 +837,17 @@ class GaveUpSingleJsonTests(Base):
         startup_tree = self.base()
         self.write("a.txt", "dirty")     # a new tree; verify has never run on it
         with open(os.path.join(self.root, ".harness", "state", "gate.json"), "w") as f:
-            json.dump({"base": {"s1": startup_tree}, "fails": {"s1": MAX_BLOCKS}}, f)
-        out = self.call(GATE, {"session_id": "s1", "last_assistant_message": "Сейчас проверю:"})
-        self.assertIn("gave up", json.loads(out)["systemMessage"])
-        self.assertEqual(self.base(), startup_tree)
+            json.dump({"base": {"s1": startup_tree}, "det_fails": {"s1": MAX_BLOCKS}}, f)
+        out = json.loads(self.call(GATE, {"session_id": "s1", "last_assistant_message": "Сейчас проверю:"}))
+        # the detector gave up, but verify ran on the same stop and blocked it (fresh verify budget)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("attempt 1/%d" % MAX_BLOCKS, out["reason"])
+        self.assertEqual(self.base(), startup_tree)  # a detector give-up still must not record base
         # the next clean stop must still run verify on that unverified tree
         r = json.loads(self.call(GATE, {"session_id": "s1"}))
         self.assertEqual(r["decision"], "block")
         self.assertIn("exited 1", r["reason"])
-        self.assertIn("attempt 1/%d" % MAX_BLOCKS, r["reason"])
+        self.assertIn("attempt 2/%d" % MAX_BLOCKS, r["reason"])
 
     def test_verify_gave_up_records_base(self):
         """The give-up that DOES record base: after 3 failing verify runs the same tree is not re-run."""
@@ -707,10 +949,12 @@ class DetectorLeadInTests(DetectorTests):
         r = self.det([{"type": "text", "text": "вот что показали замеры:"}])
         self.assertNotEqual("block", (r or {}).get("decision"))
         self.assertIn("gave up", r["systemMessage"])
+        self.assertEqual(r["systemMessage"].count("gave up"), 1, "the give-up notice must not be duplicated")
 
     def test_detector_block_logged_with_reason(self):
         self.det([{"type": "text", "text": "сейчас запущу тесты:"}])
-        lines = open(os.path.join(self.root, ".harness/state/gate.jsonl"), encoding="utf-8").read().splitlines()
+        with open(os.path.join(self.root, ".harness/state/gate.jsonl"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
         rec = json.loads(lines[-1])
         self.assertEqual(rec["result"], "BLOCK")
         self.assertIn("truncated_leadin", rec["reasons"])
@@ -770,7 +1014,10 @@ class DetectorTaskTests(DetectorTests):
         self.assertIsNone(self.gate_t())
 
     def test_status_awaiting_operator_passes(self):
-        self.write(".harness/task.md", "Status: ОЖИДАНИЕ ОПЕРАТОРА — нужен пуск стенда.\n")
+        """Waiting short-circuits the open-box check too: an ОЖИДАНИЕ task with unfinished boxes
+        must pass (otherwise the kernel's 'waiting' rule would contradict the gate)."""
+        self.write(".harness/task.md", "Status: ОЖИДАНИЕ ОПЕРАТОРА — нужен пуск стенда.\n"
+                                       "- [ ] ждём ответа\n")
         self.assertIsNone(self.gate_t())
 
     def test_hash_status_section_done_passes(self):
@@ -790,7 +1037,8 @@ class DetectorTaskTests(DetectorTests):
         self.assertIn("task_incomplete", self.gate_t()["reason"])
 
     def test_template_fresh_clean_tree_passes(self):
-        tpl = open(os.path.join(ROOT, "templates", "task.md"), encoding="utf-8").read()
+        with open(os.path.join(ROOT, "templates", "task.md"), encoding="utf-8") as f:
+            tpl = f.read()
         self.write(".harness/task.md", tpl)
         self.assertIsNone(self.gate_t())
 
@@ -808,7 +1056,8 @@ class DetectorTaskTests(DetectorTests):
 
     def test_custom_status_open_box_with_template_legend_blocks(self):
         """The template's `# legend: not started | ...` line must not mask open boxes under a custom Status."""
-        tpl = open(os.path.join(ROOT, "templates", "task.md"), encoding="utf-8").read()
+        with open(os.path.join(ROOT, "templates", "task.md"), encoding="utf-8") as f:
+            tpl = f.read()
         self.write(".harness/task.md", tpl.replace("Status: not started", "Status: working on parser"))
         r = self.gate_t()
         self.assertEqual(r["decision"], "block")
@@ -838,7 +1087,8 @@ class PayloadLogTests(Base):
         self.assertIsNone(self.gate(sess="pl1", raw=self.raw_payload()))  # fail-open path: silence
         p = os.path.join(self.root, ".harness/state/stop_payload.jsonl")
         self.assertTrue(os.path.isfile(p))
-        d = json.loads(open(p, encoding="utf-8").readlines()[-1])
+        with open(p, encoding="utf-8") as f:
+            d = json.loads(f.readlines()[-1])
         self.assertEqual(d["session_id"], "pl1")
         self.assertEqual(d["hook_event_name"], "Stop")
         self.assertEqual(d["keys"], sorted(d["keys"]))
@@ -851,7 +1101,8 @@ class PayloadLogTests(Base):
         for _ in range(2):
             self.gate(sess="pl2", raw=self.raw_payload("pl2"))
         p = os.path.join(self.root, ".harness/state/stop_payload.jsonl")
-        self.assertEqual(len(open(p, encoding="utf-8").readlines()), 2)
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 2)
 
 
 class DetectorErrorTests(Base):
@@ -870,7 +1121,8 @@ class DetectorErrorTests(Base):
         self.assertEqual(out, "")  # gate stays silent: fail open
         p = os.path.join(self.root, ".harness/state/gate_errors.jsonl")
         self.assertTrue(os.path.isfile(p))
-        d = json.loads(open(p, encoding="utf-8").readline())
+        with open(p, encoding="utf-8") as f:
+            d = json.loads(f.readline())
         self.assertEqual(d["session"], "er1")
         self.assertEqual(d["error"], "RuntimeError")
         self.assertIn("synthetic boom", d["msg"])
@@ -921,7 +1173,8 @@ class PayloadTextSourceTests(DetectorTests):
     def test_diag_fields_present(self):
         self.detp(msg="Проверил. Итог такой.")
         p = os.path.join(self.root, ".harness/state/stop_payload.jsonl")
-        d = json.loads(open(p, encoding="utf-8").readlines()[-1])
+        with open(p, encoding="utf-8") as f:
+            d = json.loads(f.readlines()[-1])
         for k in ("src", "seen_len", "seen_tail", "transcript_tail", "decision"):
             self.assertIn(k, d)
         self.assertEqual(d["src"], "payload")
@@ -1105,7 +1358,8 @@ class RotationTests(Base):
                 f.write(json.dumps({"filler": "x" * 400, "i": i}) + "\n")
         self.assertGreater(os.path.getsize(p), 1 << 20)
         self.gate(sess="rot1", raw=json.dumps({"session_id": "rot1", "hook_event_name": "Stop"}))
-        lines = open(p, encoding="utf-8").readlines()
+        with open(p, encoding="utf-8") as f:
+            lines = f.readlines()
         self.assertEqual(len(lines), 2000)
         self.assertEqual(json.loads(lines[-1])["session_id"], "rot1")
 

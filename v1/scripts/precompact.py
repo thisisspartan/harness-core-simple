@@ -16,6 +16,11 @@ OUT_CAP = 4000
 TASK_CAP = 2500
 RECENT_MAX = 15
 INSPECT_TOOLS = ("Read", "Edit", "Write")
+SEARCH_TOOLS = ("Grep", "Glob")  # Bash never appears here: a command line is not a fact worth keeping
+TAIL_SIGNAL_BYTES = 512 << 10    # the tail a signal is read from: much less than TAIL_CAP, signals sit late
+SEARCH_MAX = 5
+ERROR_MAX = 2
+SIG_CHARS = 160
 TAIL_CAP = 2 << 20   # how far back we are willing to read at all: a 70 MB transcript stays on disk
 CHUNK = 256 << 10    # read in chunks from the end and stop as soon as RECENT_MAX unique paths are in
 
@@ -101,6 +106,67 @@ def recent_lines(transcript_path):
     return out
 
 
+def _one_line(text, limit):
+    """First non-empty line of a tool_result, flattened and cut — the reason, not the whole error."""
+    for line in str(text).splitlines():
+        s = " ".join(line.split())
+        if s:
+            return s[:limit] + ("…" if len(s) > limit else "")
+    return ""
+
+
+def tail_signals(transcript_path):
+    """What the session was last searching for and what last failed, newest first.
+
+    The summarizer drops both: after a compact the model re-runs a Grep it had already run, or repeats
+    a command that just errored. Only Grep/Glob tool_use lines and is_error tool_result lines are read —
+    never a Bash command line, and never a successful result body. Read from a fixed 512 KiB tail
+    (signals sit at the very end, so this needs none of the chunk walk that recent_lines needs).
+    Fail open: any problem returns []."""
+    try:
+        size = os.path.getsize(transcript_path)
+        with open(transcript_path, "rb") as f:
+            step = min(size, TAIL_SIGNAL_BYTES)
+            f.seek(size - step)
+            blob = f.read(step)
+    except OSError:
+        return []
+    out, seen_search = [], set()
+    n_search = n_error = 0
+    for raw in reversed(blob.splitlines()):
+        if b'"tool_use"' not in raw and b'"tool_result"' not in raw:
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        msg = rec.get("message") if isinstance(rec, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and b.get("name") in SEARCH_TOOLS and n_search < SEARCH_MAX:
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                what = str(inp.get("pattern") or inp.get("regex") or "").strip()
+                where = str(inp.get("path") or "").strip()
+                if not what or what in seen_search:
+                    continue
+                seen_search.add(what)
+                n_search += 1
+                out.append("%s %s%s" % (b["name"], what[:80], (" (in %s)" % where) if where else ""))
+            elif b.get("type") == "tool_result" and b.get("is_error") is True and n_error < ERROR_MAX:
+                body = b.get("content")
+                if isinstance(body, list):
+                    body = " ".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in body)
+                line = _one_line(body, SIG_CHARS)
+                if line:
+                    n_error += 1
+                    out.append("FAILED: %s" % line)
+        if n_search >= SEARCH_MAX and n_error >= ERROR_MAX:
+            break
+    return out
+
+
 def fit_recent(base, lines, cap):
     """Append the block only as far as the output cap allows; whole lines only."""
     if not lines:
@@ -151,11 +217,25 @@ def main():
             parts.append("--- git status --short ---\n" + p.stdout.strip()[:800])
     except Exception:
         pass
+    try:
+        # what actually changed, in file names: the summarizer otherwise loses which files were touched
+        p = subprocess.run(["git", "-C", root, "diff", "HEAD", "--stat", "--", ".", ":(exclude).harness"],
+                           capture_output=True, text=True, timeout=5)
+        if p.returncode == 0 and p.stdout.strip():
+            diff = p.stdout.strip()
+            parts.append("--- git diff --stat ---\n" + diff[:500]
+                         + ("\n[…diff truncated]" if len(diff) > 500 else ""))
+    except Exception:  # noqa: BLE001
+        pass
     text = "\n\n".join(parts)
     transcript = d.get("transcript_path")
     if isinstance(transcript, str) and transcript:
         try:
-            text = fit_recent(text, recent_lines(transcript), OUT_CAP)
+            sig = tail_signals(transcript)
+            if sig:
+                text += "\n\n--- last searches and failures (newest first, from the transcript tail) ---\n" \
+                        + "\n".join(sig)
+            text = fit_recent(text, recent_lines(transcript), OUT_CAP)  # inspected block stays last
         except Exception:  # noqa: BLE001 - the block is a bonus, never a reason to break the brief
             pass
     print(text[:OUT_CAP])

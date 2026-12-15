@@ -25,9 +25,15 @@ def clean_env(**extra):
 
 
 def run_hook(script, payload, env=None, cwd=None):
+    # payloads here carry no "cwd": project_root() would fall back to os.getcwd() = the real repo,
+    # and loop_guard would log deny/stop lines into the real .harness/state/guard.jsonl.
+    # Default the subprocess cwd to the TMPDIR scratch every caller already provides.
+    env = clean_env(**(env or {}))
+    if cwd is None:
+        cwd = env.get("TMPDIR")
     p = subprocess.run([sys.executable, os.path.join(SCRIPTS, script)],
                        input=json.dumps(payload), capture_output=True, text=True,
-                       cwd=cwd, env=clean_env(**(env or {})))
+                       cwd=cwd, env=env)
     return p
 
 
@@ -397,6 +403,151 @@ class PreCompactRecentTest(unittest.TestCase):
         out = self.brief(path).stdout
         self.assertIn("Read /p/keep.py", out)
         self.assertNotIn("leak", out)
+
+
+def toolu(name, inp):
+    return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": name, "input": inp, "id": "id%d" % len(str(inp))}]}})
+
+
+def toolerr(text):
+    return json.dumps({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "e", "is_error": True, "content": text}]}})
+
+
+class PreCompactSignalsTest(unittest.TestCase):
+    """`git diff --stat` and the tail signals (last Grep/Glob, last failures): what the summarizer
+    otherwise loses, which makes the model re-search and re-fail after a compact."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pc-signals-")
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", self.tmp])
+
+    def git_repo(self):
+        for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
+                    ["git", "config", "user.name", "t"]):
+            subprocess.run(cmd, cwd=self.tmp, check=True)
+        with open(os.path.join(self.tmp, "src.py"), "w", encoding="utf-8") as f:
+            f.write("def a():\n    pass\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.tmp, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=self.tmp, check=True)
+
+    def transcript(self, lines):
+        path = os.path.join(self.tmp, "session.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def brief(self, transcript=None):
+        payload = {"cwd": self.tmp, "hook_event_name": "PreCompact", "trigger": "auto"}
+        if transcript:
+            payload["transcript_path"] = transcript
+        return run_hook("precompact.py", payload)
+
+    def test_diff_stat_lists_changed_tracked_files(self):
+        self.git_repo()
+        with open(os.path.join(self.tmp, "src.py"), "w", encoding="utf-8") as f:
+            f.write("def a():\n    return 1\n")
+        p = self.brief()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--- git diff --stat ---", p.stdout)
+        self.assertIn("src.py", p.stdout)
+        self.assertIn("1 file changed", p.stdout)
+
+    def test_diff_stat_ignores_harness_dir(self):
+        """.harness/ is invisible to tree_id(); the diff block must stay consistent with that rule,
+        otherwise a task.md edit would look like a code change."""
+        self.git_repo()
+        os.makedirs(os.path.join(self.tmp, ".harness"), exist_ok=True)
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("# Task\nGoal: initial\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.tmp, check=True)
+        subprocess.run(["git", "commit", "-qm", "track harness"], cwd=self.tmp, check=True)
+        with open(os.path.join(self.tmp, ".harness", "task.md"), "w", encoding="utf-8") as f:
+            f.write("# Task\nGoal: rewritten mid-session\n")
+        p = self.brief()
+        self.assertNotIn("--- git diff --stat ---", p.stdout)
+        self.assertNotIn("task.md |", p.stdout)
+
+    def test_searches_and_failures_are_reported_bash_is_not(self):
+        path = self.transcript([
+            toolu("Grep", {"pattern": "bump_fails", "path": "/p", "output_mode": "content"}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "cat SECRET_COMMAND_LINE"},
+                 "id": "b1"}]}}),
+            toolu("Glob", {"pattern": "tests/*.py", "path": "/p"}),
+            toolerr("Command failed with exit code 1\nnoise line"),
+            tu("Read", "/p/keep.py"),
+        ])
+        out = self.brief(path).stdout
+        self.assertIn("--- last searches and failures", out)
+        self.assertIn("Grep bump_fails (in /p)", out)
+        self.assertIn("Glob tests/*.py", out)
+        self.assertIn("FAILED: Command failed with exit code 1", out)
+        self.assertNotIn("SECRET_COMMAND_LINE", out)
+        rows = []
+        for r in out.split("--- last searches and failures", 1)[1].splitlines()[1:]:
+            if r.startswith("---"):
+                break  # the next block starts here
+            if r.strip():
+                rows.append(r)
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertTrue(row.startswith(("Grep ", "Glob ", "FAILED: ")), row)
+
+    def test_limits_five_searches_two_errors(self):
+        lines = [toolu("Grep", {"pattern": "pat%d" % i, "path": "/p"}) for i in range(8)]
+        lines += [toolu("Glob", {"pattern": "g%d" % i}) for i in range(3)]
+        lines += [toolerr("boom %d" % i) for i in range(3)]
+        out = self.brief(self.transcript(lines)).stdout
+        rows = out.split("--- last searches and failures", 1)[1].splitlines()[1:]
+        self.assertEqual(len([r for r in rows if r.startswith(("Grep ", "Glob "))]), 5)
+        self.assertEqual(len([r for r in rows if r.startswith("FAILED: ")]), 2)
+        self.assertIn("pat7", out)   # newest first
+        self.assertNotIn("pat2\n", out)
+
+    def test_search_cap_holds_without_any_errors(self):
+        """Without failures the early `break` never fires: SEARCH_MAX alone must cap the block."""
+        lines = [toolu("Grep", {"pattern": "only%d" % i, "path": "/p"}) for i in range(9)]
+        out = self.brief(self.transcript(lines)).stdout
+        rows = [r for r in out.split("--- last searches and failures", 1)[1].splitlines()[1:]
+                if r.startswith(("Grep ", "Glob "))]
+        self.assertEqual(len(rows), 5)
+        self.assertIn("only8", out)
+        self.assertNotIn("only3", out)
+
+    def test_error_line_is_cut_to_one_line(self):
+        out = self.brief(self.transcript([toolerr("first line\nsecond line\nthird")])).stdout
+        self.assertIn("FAILED: first line", out)
+        self.assertNotIn("second line", out)
+
+    def test_long_error_line_is_cut_at_160_chars_and_marked(self):
+        long = "E" * 300
+        out = self.brief(self.transcript([toolerr(long + "\nignored tail")])).stdout
+        self.assertIn("FAILED: " + "E" * 160 + "…", out)
+        self.assertNotIn("E" * 161, out)
+        self.assertNotIn("ignored tail", out)
+
+    def test_signals_come_before_the_inspected_block(self):
+        path = self.transcript([toolu("Grep", {"pattern": "lastgrep", "path": "/p"}),
+                                tu("Read", "/p/keep.py")])
+        out = self.brief(path).stdout
+        self.assertLess(out.index("--- last searches and failures"), out.index("--- recently inspected"))
+        self.assertTrue(out.rstrip().endswith("Read /p/keep.py"))
+
+    def test_no_transcript_means_no_signals_block(self):
+        out = self.brief().stdout
+        self.assertNotIn("last searches and failures", out)
+        missing = self.brief(os.path.join(self.tmp, "no-such.jsonl")).stdout
+        self.assertNotIn("last searches and failures", missing)
+
+    def test_search_tools_are_exactly_grep_glob(self):
+        import precompact
+        self.assertEqual(set(precompact.SEARCH_TOOLS), {"Grep", "Glob"})
+        self.assertEqual(set(precompact.INSPECT_TOOLS), {"Read", "Edit", "Write"})
+        self.assertLess(precompact.TAIL_SIGNAL_BYTES, precompact.TAIL_CAP)
 
 
 class HarnessInitSkillContractTest(unittest.TestCase):

@@ -60,6 +60,16 @@ def tree_id(root):
     return h.hexdigest()
 
 
+def file_sha1(path):
+    """Content identity of a single file (`.harness/verify`), used because tree_id() deliberately
+    excludes .harness/. Fail-open: a missing or unreadable file returns None."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def state_path(root):
     return os.path.join(root, ".harness", "state", "gate.json")
 
@@ -74,7 +84,7 @@ def load_state(root):
 
 
 def save_state(root, state):
-    for key in ("base", "fails"):
+    for key in ("base", "fails", "det_fails", "base_verify"):
         m = state.get(key)
         if isinstance(m, dict) and len(m) > 50:
             for k in list(m)[:-50]:

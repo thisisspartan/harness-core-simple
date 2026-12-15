@@ -206,10 +206,11 @@ class ProjectObserverTests(SyntheticBase):
 
     def test_state_gate_session_keys(self):
         with open(os.path.join(self.state, "gate.json"), "w") as f:
-            json.dump({"base": {"s1": "abc", "s2": "def"}, "fails": {"s1": 2}}, f)
+            json.dump({"base": {"s1": "abc", "s2": "def"}, "fails": {"s1": 2}, "det_fails": {"s1": 1, "s2": 1}}, f)
         m = metrics.project_metrics(self.root)
         self.assertEqual(m["state_session_keys"], 2)
-        self.assertEqual(m["state_open_fails"], 1)
+        self.assertEqual(m["state_open_fails"], 1)       # verify's budget: one session
+        self.assertEqual(m["state_open_det_fails"], 2)   # the detectors' budget is reported separately
 
 
 class ReadOnlyCliTests(SyntheticBase):

@@ -7,7 +7,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lib import git, load_state, loop_same_n, project_root, save_state, tree_id  # noqa: E402
+from lib import file_sha1, git, load_state, loop_same_n, project_root, save_state, tree_id  # noqa: E402
 
 for _stream in (sys.stdin, sys.stdout):  # Claude Code speaks UTF-8 on hook stdio, whatever the locale
     if hasattr(_stream, "reconfigure"):
@@ -99,6 +99,9 @@ def main():
         base = st.setdefault("base", {})
         if sess not in base:
             base[sess] = tree
+            # tree_id() ignores .harness/, so the verify script itself is fingerprinted separately:
+            # a verify created or edited mid-session must not look like 'nothing changed'.
+            st.setdefault("base_verify", {})[sess] = file_sha1(os.path.join(root, ".harness", "verify"))
             save_state(root, st)
 
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stop hook with three guards, sharing one per-session block counter (max MAX_BLOCKS in a row):
+"""Stop hook with three guards, one per-session block counter PER KIND (verify: `fails`, detectors:
+`det_fails`, each capped at MAX_BLOCKS):
 1. truncated_leadin / empty_turn: the driver model ended a turn with a lead-in ("сейчас проверю:", "вот что…:")
    or with no visible text at all — read the last assistant turn from transcript_path (text blocks only).
 2. task_incomplete: .harness/task.md says the task is still in progress (explicit active status, or unchecked
@@ -17,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lib import load_state, log, project_root, rotate_tail, save_state, tree_id  # noqa: E402
+from lib import file_sha1, load_state, log, project_root, rotate_tail, save_state, tree_id  # noqa: E402
 
 for _stream in (sys.stdin, sys.stdout):  # Claude Code speaks UTF-8 on hook stdio, whatever the locale
     if hasattr(_stream, "reconfigure"):
@@ -281,24 +282,32 @@ def log_gate_error(root, sess, e):
 
 
 def clear_fails(root, st, sess):
-    """An allowed stop ends the 'in a row' streak."""
-    if sess in st.get("fails", {}):
-        st["fails"].pop(sess, None)
+    """An allowed stop ends the 'in a row' streak in BOTH counters."""
+    changed = False
+    for bucket in ("fails", "det_fails"):
+        if sess in st.get(bucket, {}):
+            st[bucket].pop(sess, None)
+            changed = True
+    if changed:
         save_state(root, st)
 
 
-def bump_fails(root, sess, st, extra_log):
-    """Shared per-session block counter. -> attempt number, or None if the cap is reached (gave up, state saved).
+def bump_fails(root, sess, st, extra_log, bucket="fails"):
+    """Per-session, PER-KIND block counter (`fails` for verify, `det_fails` for the detectors),
+    each capped at MAX_BLOCKS. -> attempt number, or None if the cap is reached (gave up, state saved).
+    The two budgets are separate on purpose: two cosmetic lead-in blocks must not spend the verify
+    gate's budget and switch the oracle off for the rest of the session.
     The `base` tree is recorded only for a verify give-up: it means 'this tree was checked and we stopped
     nagging about it'. A detector give-up must NOT write it — that would mark an unverified tree as settled
     and silently switch the verify gate off for the rest of the session."""
-    fails = st.setdefault("fails", {})
+    fails = st.setdefault(bucket, {})
     res = extra_log.pop("res", "FAIL")  # a log label, not a field: keep it out of the GAVE_UP record too
     n = fails.get(sess, 0) + 1
     if n > MAX_BLOCKS:
         fails.pop(sess, None)
         if extra_log.get("kind") == "verify":
             st.setdefault("base", {})[sess] = tree_id(root) or "nogit"
+            st.setdefault("base_verify", {})[sess] = file_sha1(os.path.join(root, ".harness", "verify"))
         log(root, dict(session=sess, result="GAVE_UP", attempt=n, **extra_log))
         save_state(root, st)
         return None
@@ -343,53 +352,75 @@ def main():
     except Exception as e:  # noqa: BLE001 - a broken detector never breaks the session, but it is logged
         log_gate_error(root, sess, e)
     log_payload(root, payload, src, txt, "detector:%s" % ";".join(reasons) if reasons else None)
+    det_msg = None
     if reasons:
         n = bump_fails(root, sess, st, {"kind": "detector", "reasons": reasons, "res": "BLOCK",
-                                        "verify_exists": os.path.isfile(os.path.join(root, ".harness", "verify"))})
+                                        "verify_exists": os.path.isfile(os.path.join(root, ".harness", "verify"))},
+                       bucket="det_fails")
         if n is not None:
             msgs = {"truncated_leadin": LEADIN_MSG, "empty_turn": EMPTY_MSG, "task_incomplete": TASK_MSG,
                     "layout_leak": LEAK_MSG}
             print(json.dumps({"decision": "block", "reason": "; ".join(reasons) + " (attempt %d/%d). %s"
                               % (n, MAX_BLOCKS, " ".join(msgs[r] for r in reasons))}))
             return
-        print(json.dumps({"systemMessage": "harness gate gave up: %s after %d blocks"
-                          % ("; ".join(reasons), MAX_BLOCKS)}))
-        return  # one stop = one JSON object on stdout; verify is not run after a detector gave up
+        det_msg = "harness gate gave up: %s after %d blocks" % ("; ".join(reasons), MAX_BLOCKS)
+        # fall through to guard 3: a detector give-up must not switch the verify oracle off for this stop
 
-    # --- guard 3: legacy verify gate (unchanged) ---
+    def emit(msg=None):
+        """Exactly one JSON object on stdout; with det_msg set, the give-up notice is merged, not appended."""
+        parts = [p for p in (det_msg, msg) if p]
+        if parts:
+            print(json.dumps({"systemMessage": "; ".join(parts)}))
+
+    # --- guard 3: verify gate (keyed by the tree AND the hash of .harness/verify itself) ---
+    # Reached even after a detector give-up: the Oracle must not silently switch off for this stop.
     verify = os.path.join(root, ".harness", "verify")
     if not os.path.isfile(verify):
         clear_fails(root, st, sess)
+        emit()
         return
     if not os.access(verify, os.X_OK):
-        print(json.dumps({"systemMessage": "harness gate off: .harness/verify is not executable (chmod +x)"}))
+        emit("harness gate off: .harness/verify is not executable (chmod +x)")
         return
     tree = tree_id(root)
     if tree is None:
         clear_fails(root, st, sess)
+        emit()
         return
-    if tree == st.get("pass") or tree == st.get("base", {}).get(sess):
+    vsha = file_sha1(verify)
+    bv = st.get("base_verify", {})
+    # tree_id() ignores .harness/, so a cached tree match is only trustworthy together with the hash of
+    # the verify script that produced it: a verify created or edited mid-session must run again.
+    # A state file written before these keys existed keeps the old behaviour (no key = no re-run).
+    pass_hit = tree == st.get("pass") and ("pass_verify" not in st or st.get("pass_verify") == vsha)
+    base_hit = tree == st.get("base", {}).get(sess) and (sess not in bv or bv.get(sess) == vsha)
+    if pass_hit or base_hit:
         clear_fails(root, st, sess)
-        return  # already verified, or nothing changed in this session: do not re-run
+        emit()  # already verified by this exact script, or nothing changed in this session: do not re-run
+        return
     t0 = time.time()
     rc, tail = run_verify(root, verify)
     secs = round(time.time() - t0, 1)
     fails = st.setdefault("fails", {})
     if rc == 0:
         st["pass"] = tree_id(root) or tree  # AFTER the run: verify may itself create files (build artifacts)
+        st["pass_verify"] = vsha
         fails.pop(sess, None)
+        st.get("det_fails", {}).pop(sess, None)  # a PASSing stop is an allowed stop: it ends both streaks
         log(root, {"session": sess, "result": "PASS", "secs": secs})
         save_state(root, st)
+        if det_msg:
+            emit("verify PASS: the tree is checked")  # the stop ends nagging: one JSON, merged
         return
     why = "timed out after %ds" % TIMEOUT if rc is None else "exited %d" % rc
     n = bump_fails(root, sess, st, {"kind": "verify", "rc": rc, "secs": secs})
     if n is not None:
+        # only the block JSON on stdout: the detector GAVE_UP is already in gate.jsonl
         print(json.dumps({"decision": "block",
                           "reason": ".harness/verify %s (attempt %d/%d). Last %d lines:\n%s"
                                     % (why, n, MAX_BLOCKS, TAIL_LINES, tail)}))
     else:
-        print(json.dumps({"systemMessage": "harness gate gave up: .harness/verify still failing after %d attempts:\n%s"
-                          % (MAX_BLOCKS, tail)}))
+        emit("harness gate gave up: .harness/verify still failing after %d attempts:\n%s" % (MAX_BLOCKS, tail))
 
 
 if __name__ == "__main__":

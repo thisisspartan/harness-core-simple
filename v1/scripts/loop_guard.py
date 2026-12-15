@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""PreToolUse loop guard: blocks 8 identical calls or 3 cycles of length 2..4 in a row.
+"""PreToolUse loop guard: blocks 8 identical calls, 3 cycles of length 2..4 in a row, a no-op Edit,
+and a bare `cat`/unbounded `head`/`tail` of a file over 4096 B (bash_cat: the whole file lands in context).
 
 Two-stage response (measured low-bit session, 14.12): the 1st and 2nd hit only block the call
 (stderr + exit 2 / permissionDecision deny); the 3rd consecutive block stops the loop outright
@@ -7,10 +8,10 @@ Two-stage response (measured low-bit session, 14.12): the 1st and 2nd hit only b
 HARNESS_GATE=0 -> the guard never intervenes. State is isolated per (session_id, agent_id).
 Every blocked call is logged to .harness/state/guard.jsonl in projects that have .harness/.
 """
-import hashlib, json, os, re, sys, tempfile
+import hashlib, json, os, re, shlex, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lib import log_guard, loop_same_n  # noqa: E402
+from lib import log_guard, loop_same_n, project_root  # noqa: E402
 
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
@@ -105,6 +106,64 @@ def clear_state():
             pass
 
 
+FAT_FILE = 4096      # same threshold metrics.py uses for a tool_result that is big enough to hurt
+HEAD_TAIL_MAX = 150  # a bounded tail of a fat file is what start.py tells the model to do
+
+
+def _subcommands(cmd):
+    out = []
+    for part in re.split(r"&&|\|\|", cmd):
+        out.extend(s for s in part.split(";") if s.strip())
+    return out
+
+
+def detect_bash_cat(cmd, root):
+    """A bare `cat` of a big file — or an unbounded head/tail of one — dumps the whole file into context.
+    Only subcommands whose output actually reaches the model are judged: a redirect (>), a pipe (|) or a
+    heredoc (<<) sends it elsewhere, and that is the measured blind zone (262 of 324 Bash calls use them).
+    Returns a reason string, or None to allow."""
+    for sub in _subcommands(cmd):
+        if "<<" in sub or "|" in sub or ">" in sub:
+            continue
+        try:
+            toks = shlex.split(sub)
+        except ValueError:
+            continue
+        prog = toks[0] if toks else ""
+        if prog not in ("cat", "head", "tail"):
+            continue
+        n, args = None, []
+        it = iter(toks[1:])
+        for t in it:
+            if t in ("-n", "--lines"):
+                try:
+                    n = int(next(it))
+                except (StopIteration, ValueError):
+                    n = None
+            elif t.startswith("-n") and t[2:].isdigit():
+                n = int(t[2:])
+            elif t.startswith("-"):
+                continue
+            else:
+                args.append(t)
+        if prog in ("head", "tail") and (n is None or n <= HEAD_TAIL_MAX):
+            continue  # head/tail default to 10 lines: bounded output is the point of the tool
+        for a in args:
+            if any(c in a for c in "$*?~`{"):
+                continue  # not a plain path: shell expansion could resolve to anything
+            path = a if os.path.isabs(a) else os.path.join(root, a)
+            if os.path.isdir(path):
+                continue  # a directory's size is not a file's size
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue  # a missing path is not a context blow-up
+            if size > FAT_FILE:
+                shown = "%s %s" % (prog, a) if prog == "cat" else "%s -n %s %s" % (prog, n, a)
+                return "%s reads %d B of one file into context" % (shown, size)
+    return None
+
+
 # a no-op Edit can never change the file: it is denied, but it is counted too — a model that repeats
 # the same old_string == new_string three times is in a loop, exactly like an identical-call loop.
 if (name == "Edit" and isinstance(inp, dict)
@@ -125,6 +184,29 @@ if (name == "Edit" and isinstance(inp, dict)
         save_json(blocks_path, {"key": "noop", "count": n, **({"last_blocked": keep} if keep else {})})
         print(json.dumps(deny(reason)))
     sys.exit(0)
+
+if name == "Bash":
+    why = detect_bash_cat(payload, project_root(d))
+    if why:
+        reason = (f"{why}. Не читай файл целиком через Bash: перечитай его через "
+                  "Read(file_path, offset, limit), либо redirected вывод уже на диске — покажи tail -n 60.")
+        n = bump_blocks("bash_cat")  # one counter per agent, like every other loop kind
+        log_guard(d, "loop_guard", "stop" if n >= STOP_BLOCKS else "deny", "bash_cat")
+        if n >= STOP_BLOCKS:
+            clear_state()
+            out = deny(f"Loop guard stopped the session: {why} in a row, {n} blocked calls in a row.")
+            out["continue"] = False
+            out["stopReason"] = f"loop guard stopped: {STOP_BLOCKS} consecutive blocked calls ({why})"
+            print(json.dumps(out))
+        else:
+            # same two stages as the cycle loop: stderr + exit 2 keeps the reason in the tool error
+            save_json(blocks_path, {"key": "bash_cat", "count": n, "last_blocked": h})
+            sys.stderr.write(
+                f"Loop guard blocked Bash (bash_cat: {why}, block {n}/{STOP_BLOCKS}). "
+                "Use Read(file_path, offset, limit) or `tail -n 60` of a file you already redirected.\n"
+            )
+            sys.exit(2)  # exit 2 is what blocks the call; exit 0 with stderr would only warn
+        sys.exit(0)
 
 hist = load_history()
 cand = (hist + [h])[-CAP:]

@@ -22,9 +22,13 @@ def clean_env(**extra):
 
 
 def run_hook(script, payload, env=None):
+    # cwd must not be the real repo: payloads here carry no "cwd", so project_root() falls back to
+    # os.getcwd() and the hook would log deny/stop lines into the real .harness/state/guard.jsonl
+    env = clean_env(**(env or {}))
+    cwd = env.get("TMPDIR") or None
     return subprocess.run([sys.executable, os.path.join(SCRIPTS, script)],
                           input=json.dumps(payload), capture_output=True, text=True,
-                          env=clean_env(**(env or {})))
+                          env=env, cwd=cwd)
 
 
 def bash(cmd, sid):

@@ -13,7 +13,8 @@ CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 SETTINGS="${SETTINGS:-$DIR/settings.json}"
 command -v "$CLAUDE_BIN" >/dev/null 2>&1 || [ -x "$CLAUDE_BIN" ] || { echo "launch: no binary $CLAUDE_BIN (set CLAUDE_BIN=...)" >&2; exit 1; }
 # Канон для локальной Strata/Qwen3.8: cp v1/examples/strata.settings.example.json settings.json
-# (131072, DISABLE_1M_CONTEXT, PCT_OVERRIDE=70, ENABLE_TOOL_SEARCH=false, HARNESS_LOOP_SAME_N=3, bypassPermissions).
+# (131072, DISABLE_1M_CONTEXT, PCT_OVERRIDE=88, MAX_OUTPUT_TOKENS=8192, BASH_MAX_OUTPUT_LENGTH=8000,
+#  ENABLE_TOOL_SEARCH=false, HARNESS_LOOP_SAME_N=3, bypassPermissions).
 [ -f "$SETTINGS" ] || { echo "launch: no $SETTINGS (cp settings.example.json settings.json and fill it; for Strata/Qwen3.8 cp v1/examples/strata.settings.example.json settings.json)" >&2; exit 1; }
 echo "launch: $CLAUDE_BIN  plugin=$DIR/v1  settings=$SETTINGS  cwd=$PWD"
 exec "$CLAUDE_BIN" --plugin-dir "$DIR/v1" --settings "$SETTINGS" "$@"
